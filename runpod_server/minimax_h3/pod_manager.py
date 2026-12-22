@@ -22,10 +22,12 @@ Environment variables:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
 import time
+import uuid
 
 import httpx
 
@@ -174,11 +176,14 @@ def start_pod() -> str:
         # Pod is running — check if ComfyUI is responding
         try:
             resp = httpx.get(f"{comfyui_url}/system_stats", timeout=10.0)
-            if resp.status_code == 200:
-                logger.info("ComfyUI is ready at %s", comfyui_url)
-                return comfyui_url
+            comfy_ready = resp.status_code == 200
         except Exception:
-            pass  # Not ready yet
+            comfy_ready = False  # Not ready yet
+        if comfy_ready:
+            logger.info("ComfyUI is ready at %s", comfyui_url)
+            cleanup_h3_workspace()
+            _wait_for_comfyui(comfyui_url)
+            return comfyui_url
 
     raise RuntimeError(
         f"Pod {_POD_ID} failed to start within {_START_TIMEOUT_S}s"
@@ -199,6 +204,226 @@ def stop_pod() -> None:
     """
     result = _graphql(query, {"podId": _POD_ID})
     logger.info("Pod stop requested: %s", result)
+
+
+def _jupyter_base_url() -> str:
+    return f"https://{_POD_ID}-8888.proxy.runpod.net"
+
+
+def _jupyter_execute(code: str, timeout_s: float = 180.0) -> str:
+    """Run Python on the pod through the template Jupyter server.
+
+    ComfyUI writes clips onto the network volume at /workspace. Jupyter is the
+    available remote shell on this template, and it is required to delete those
+    files: the Contents API moves deletes into .Trash on the same volume.
+    """
+    try:
+        from websocket import create_connection
+    except ImportError as exc:
+        raise RuntimeError(
+            "websocket-client is required to clean MiniMax H3 pod disk space"
+        ) from exc
+
+    base = _jupyter_base_url()
+    with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+        client.get(f"{base}/lab")
+        xsrf = client.cookies.get("_xsrf")
+        headers = {"X-XSRFToken": xsrf} if xsrf else {}
+        kernels = client.get(f"{base}/api/kernels").json()
+        created = False
+        if kernels:
+            kernel_id = kernels[0]["id"]
+        else:
+            resp = client.post(f"{base}/api/kernels", json={"name": "python3"}, headers=headers)
+            resp.raise_for_status()
+            kernel_id = resp.json()["id"]
+            created = True
+        cookie_header = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+
+    ws_url = f"wss://{_POD_ID}-8888.proxy.runpod.net/api/kernels/{kernel_id}/channels"
+    ws = create_connection(
+        ws_url,
+        timeout=timeout_s,
+        cookie=cookie_header,
+        header=[f"X-XSRFToken: {xsrf}"] if xsrf else None,
+    )
+    session = uuid.uuid4().hex
+    msg_id = uuid.uuid4().hex
+    try:
+        ws.send(json.dumps({
+            "header": {
+                "msg_id": msg_id,
+                "username": "pipeline",
+                "session": session,
+                "msg_type": "execute_request",
+                "version": "5.3",
+            },
+            "parent_header": {},
+            "metadata": {},
+            "content": {
+                "code": code,
+                "silent": False,
+                "store_history": False,
+                "user_expressions": {},
+                "allow_stdin": False,
+                "stop_on_error": True,
+            },
+            "channel": "shell",
+        }))
+        outputs: list[str] = []
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            data = json.loads(ws.recv())
+            if (data.get("parent_header") or {}).get("msg_id") != msg_id:
+                continue
+            msg_type = data.get("msg_type")
+            content = data.get("content") or {}
+            if msg_type == "stream":
+                outputs.append(content.get("text", ""))
+            elif msg_type == "error":
+                raise RuntimeError("\n".join(content.get("traceback") or [str(content.get("evalue"))]))
+            elif msg_type == "execute_reply":
+                if content.get("status") == "error":
+                    raise RuntimeError(str(content.get("evalue") or "Jupyter execute failed"))
+                break
+        else:
+            raise RuntimeError("Jupyter execute timed out")
+        return "".join(outputs)
+    finally:
+        ws.close()
+        if created:
+            try:
+                with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+                    client.get(f"{base}/lab")
+                    xsrf = client.cookies.get("_xsrf")
+                    headers = {"X-XSRFToken": xsrf} if xsrf else {}
+                    client.delete(f"{base}/api/kernels/{kernel_id}", headers=headers)
+            except Exception:
+                pass
+
+
+def _wait_for_comfyui(comfyui_url: str, timeout_s: float = 180.0) -> None:
+    """Wait until ComfyUI answers after a cleanup restart."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            resp = httpx.get(f"{comfyui_url}/system_stats", timeout=10.0)
+            if resp.status_code == 200:
+                return
+        except Exception:
+            pass
+        time.sleep(3)
+    raise RuntimeError(f"ComfyUI did not recover at {comfyui_url} after cleanup")
+
+
+def cleanup_h3_workspace() -> None:
+    """Delete leftover pipeline clips and keep ComfyUI logs off the volume.
+
+    MiniMax H3 SaveVideo writes every clip to /workspace/ComfyUI/output/video.
+    The pipeline downloads the MP4 and never removed the pod copy, so thousands
+    of clips filled the 150 GB network volume. ComfyUI also sends stdout/stderr
+    to a log on that volume; once the quota is hit, tqdm cannot flush and every
+    sample fails with OSError: [Errno 122] Disk quota exceeded.
+    """
+    if not _POD_ID:
+        return
+    code = r'''
+import glob, os, subprocess, time
+removed = 0
+bytes_removed = 0
+patterns = [
+    "/workspace/ComfyUI/output/video/h3_pipeline_*.mp4",
+    "/workspace/ComfyUI/output/h3_pipeline_*.mp4",
+    "/workspace/ComfyUI/output/**/h3_pipeline_*.mp4",
+]
+seen = set()
+for pattern in patterns:
+    for path in glob.glob(pattern, recursive=True):
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        size = os.path.getsize(path)
+        os.remove(path)
+        removed += 1
+        bytes_removed += size
+
+probe = "/workspace/.pipeline_quota_probe"
+with open(probe, "w") as fh:
+    fh.write("ok")
+os.remove(probe)
+
+# Keep progress-bar writes off the network volume. Container disk is large
+# and empty; the volume is almost full of model weights.
+need_restart = True
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode()
+    except Exception:
+        continue
+    if "/ComfyUI/main.py" not in cmd:
+        continue
+    try:
+        dest = os.readlink(f"/proc/{pid}/fd/2")
+    except Exception:
+        dest = ""
+    if dest.startswith("/tmp/") and "(deleted)" not in dest:
+        need_restart = False
+    break
+
+if need_restart:
+    subprocess.call(["pkill", "-f", "/ComfyUI/main.py"])
+    time.sleep(3)
+    log = open("/tmp/comfyui_pipeline.log", "ab")
+    subprocess.Popen(
+        [
+            "python3", "/ComfyUI/main.py", "--listen",
+            "--enable-cors-header", "*",
+            "--use-sage-attention",
+            "--extra-model-paths-config", "/ComfyUI/extra_model_paths.yaml",
+            "--disable-dynamic-vram",
+        ],
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+print(f"removed={removed} bytes={bytes_removed} restarted={need_restart}")
+'''
+    try:
+        output = _jupyter_execute(code, timeout_s=180.0).strip()
+        logger.info("H3 workspace cleanup: %s", output or "done")
+    except Exception as exc:
+        raise RuntimeError(
+            "MiniMax H3 pod cleanup failed. The network volume may be full, "
+            f"or Jupyter on the pod is unreachable: {exc}"
+        ) from exc
+
+
+def delete_h3_output(filename: str, subfolder: str = "") -> None:
+    """Delete one downloaded ComfyUI output file from the network volume."""
+    if not filename or "/" in filename or "\\" in filename or filename in {".", ".."}:
+        logger.warning("Refusing to delete unsafe H3 output filename %r", filename)
+        return
+    if subfolder and (".." in subfolder or subfolder.startswith("/") or "\\" in subfolder):
+        logger.warning("Refusing to delete unsafe H3 output subfolder %r", subfolder)
+        return
+    rel = f"{subfolder.strip('/')}/{filename}" if subfolder else filename
+    path = f"/workspace/ComfyUI/output/{rel}"
+    code = (
+        "import os\n"
+        f"path = {path!r}\n"
+        "if os.path.isfile(path):\n"
+        "    os.remove(path)\n"
+        "    print('deleted', path)\n"
+        "else:\n"
+        "    print('missing', path)\n"
+    )
+    try:
+        output = _jupyter_execute(code, timeout_s=60.0).strip()
+        logger.info("H3 output cleanup: %s", output)
+    except Exception as exc:
+        logger.warning("Could not delete H3 output %s: %s", path, exc)
 
 
 def is_ready() -> bool:

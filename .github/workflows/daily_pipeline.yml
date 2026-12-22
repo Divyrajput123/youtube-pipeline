@@ -65,7 +65,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -e .
-          pip install pyngrok mutagen google-auth google-auth-httplib2
+          pip install pyngrok mutagen google-auth google-auth-httplib2 websocket-client
 
       - name: Create output directories
         run: |

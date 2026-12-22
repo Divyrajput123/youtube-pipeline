@@ -137,6 +137,19 @@ class ViewmaxClient(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def _delete_h3_pod_output(filename: str, subfolder: str = "") -> None:
+    """Remove a downloaded clip from the H3 pod volume so outputs cannot fill it."""
+    try:
+        from runpod_server.minimax_h3.pod_manager import delete_h3_output
+    except ImportError:
+        logger.debug("H3 pod manager unavailable — skipping remote output delete")
+        return
+    try:
+        delete_h3_output(filename, subfolder)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ViewmaxMCPClient: could not delete H3 output %s: %s", filename, exc)
+
+
 def _generate_placeholder_clip_jpeg(prompt: str) -> bytes:
     """Generate a placeholder 1920×1080 JPEG with prompt text for testing.
     
@@ -314,6 +327,8 @@ class ViewmaxMCPClient:
                     first_frame_filename=_first_frame,
                 )
             except Exception as exc:
+                if is_production_mode():
+                    raise
                 logger.warning(
                     "ViewmaxMCPClient: MiniMax H3 failed ('%s'): %s — using placeholder.",
                     prompt[:60],
@@ -790,6 +805,7 @@ class ViewmaxMCPClient:
                                             "ViewmaxMCPClient: H3 received %d bytes of MP4 (%ds clip)",
                                             len(mp4_bytes), duration,
                                         )
+                                        _delete_h3_pod_output(filename, subfolder)
                                         return mp4_bytes
 
                                 raise RuntimeError(
@@ -2374,6 +2390,11 @@ class Visual_Generator:
             visual_prompt_mode=self._visual_prompt_mode,
             script_style=self._script_style,
         )
+        if is_production_mode() and clip_results and all(c.is_fallback for c in clip_results):
+            raise VisualGeneratorError(
+                f"All {len(clip_results)} video clips failed for video_id={video_id}. "
+                "Refusing to compile a placeholder-only video in production."
+            )
 
         # ---- 4. Build per-clip durations ----------------------------------------
         # Cinematic mode: 1 clip per scene, each exactly CLIP_DURATION seconds.
