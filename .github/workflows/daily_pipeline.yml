@@ -50,6 +50,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read video provider
+        run: |
+          PROVIDER=$(python3 -c "import json; print(json.load(open('config.json')).get('visual_video_provider','minimax_h3'))")
+          echo "VIDEO_PROVIDER=${PROVIDER}" >> "$GITHUB_ENV"
+          echo "Video provider: ${PROVIDER}"
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -111,6 +117,11 @@ jobs:
             echo "RUNWAY_API_KEY=${{ secrets.RUNWAY_API_KEY }}"
             echo "RUNPOD_API_KEY=${{ secrets.RUNPOD_API_KEY }}"
             echo "RUNPOD_H3_POD_ID=${{ secrets.RUNPOD_H3_POD_ID }}"
+            SEEDANCE_RESOLUTION_VAL="${{ secrets.SEEDANCE_RESOLUTION }}"
+            if [ -z "$SEEDANCE_RESOLUTION_VAL" ]; then
+              SEEDANCE_RESOLUTION_VAL="720p"
+            fi
+            echo "SEEDANCE_RESOLUTION=${SEEDANCE_RESOLUTION_VAL}"
             echo "SMTP_PASSWORD=${{ secrets.SMTP_PASSWORD }}"
             echo "INSTAGRAM_ACCESS_TOKEN=${{ secrets.INSTAGRAM_ACCESS_TOKEN }}"
             echo "INSTAGRAM_ACCOUNT_ID=${{ secrets.INSTAGRAM_ACCOUNT_ID }}"
@@ -122,7 +133,7 @@ jobs:
           grep -c "GOOGLE_CLOUD_API_KEY" .env && echo "GOOGLE_CLOUD_API_KEY present"
 
       - name: Start MiniMax H3 Pod (if using minimax_h3 provider)
-        if: env.RUNPOD_H3_POD_ID != ''
+        if: env.RUNPOD_H3_POD_ID != '' && env.VIDEO_PROVIDER == 'minimax_h3'
         run: |
           echo "🚀 Starting MiniMax H3 ComfyUI Pod (will retry up to 30 min if GPU unavailable)..."
           PYTHONPATH=src python runpod_server/minimax_h3/pod_manager.py start
@@ -178,7 +189,7 @@ jobs:
           PYTHONUNBUFFERED: 1
 
       - name: Stop MiniMax H3 Pod (always, even on failure)
-        if: always() && env.RUNPOD_H3_POD_ID != ''
+        if: always() && env.RUNPOD_H3_POD_ID != '' && env.VIDEO_PROVIDER == 'minimax_h3'
         run: |
           echo "🛑 Stopping MiniMax H3 Pod..."
           PYTHONPATH=src python runpod_server/minimax_h3/pod_manager.py stop || true

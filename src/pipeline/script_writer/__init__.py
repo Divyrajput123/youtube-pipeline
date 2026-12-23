@@ -605,6 +605,7 @@ def _build_cinematic_generation_prompt(
     style_profile: StyleProfile,
     min_words: int,
     max_words: int,
+    clip_duration_seconds: int = 15,
 ) -> str:
     """Construct the Claude generation prompt for cinematic mode.
 
@@ -625,8 +626,10 @@ def _build_cinematic_generation_prompt(
     sp = style_profile
     duration_min = max_words / _WPM
 
-    # Derive approximate clip count: 1 clip per 15s
-    total_clips = max(4, round(duration_min * 60 / 15))
+    # One screenplay scene per generated clip. Seedance uses 30s clips;
+    # H3/Kling keep the existing 15s scene planning unless a duration is passed.
+    clip_seconds = max(4, int(clip_duration_seconds or 15))
+    total_clips = max(4, round(duration_min * 60 / clip_seconds))
     # Dialogue clips: roughly 1 in every 3 clips has dialogue
     dialogue_clips = max(3, total_clips // 3)
     action_clips = total_clips - dialogue_clips
@@ -670,7 +673,7 @@ SCREENPLAY RULES (follow ALL of them):
 ---
 REQUIRED OUTPUT FORMAT (follow exactly):
 
-Write {total_clips} scenes. Each scene is one 15-second clip.
+Write {total_clips} scenes. Each scene is one {clip_seconds}-second clip.
 Use this exact format for each scene:
 
 ## SCENE [N] — [SLUG: e.g. INT. ROOFTOP - DUSK or EXT. CRATER - NIGHT]
@@ -799,6 +802,7 @@ class Script_Writer:
         script_duration_minutes: Optional[float] = None,
         script_style: str = "cinematic_storytelling",
         visual_prompt_mode: str = "narration",
+        clip_duration_seconds: Optional[int] = None,
     ) -> Script:
         """Generate a new script for *topic* styled after *style_profile*.
 
@@ -860,7 +864,13 @@ class Script_Writer:
             max_words = _MAX_WORDS
 
         if visual_prompt_mode == "cinematic":
-            prompt = _build_cinematic_generation_prompt(topic, style_profile, min_words, max_words)
+            prompt = _build_cinematic_generation_prompt(
+                topic,
+                style_profile,
+                min_words,
+                max_words,
+                clip_duration_seconds=clip_duration_seconds or 15,
+            )
             logger.info(
                 "Script_Writer.generate: using cinematic screenplay format for video_id=%s",
                 video_id,

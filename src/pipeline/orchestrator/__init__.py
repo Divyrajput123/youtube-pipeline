@@ -254,10 +254,15 @@ class Orchestrator:
         self._asset_store = asset_store
         self._content_calendar = content_calendar
         self._notifier = notifier
-
         # In-memory log accumulator: list of LogEntry objects for the current run.
         # Flushed to Asset_Store after each stage via _flush_log().
         self._log_entries: list[LogEntry] = []
+
+    def _cinematic_clip_duration_seconds(self) -> Optional[int]:
+        """Seedance cinematic scenes are 30s; other providers keep 15s planning."""
+        if self._config.visual_video_provider == "seedance":
+            return 30
+        return None
 
     # ------------------------------------------------------------------
     # Task 16.1 — start_pipeline
@@ -424,6 +429,7 @@ class Orchestrator:
                 script_duration_minutes=self._config.script_duration_minutes,
                 script_style=self._config.script_style,
                 visual_prompt_mode=self._config.visual_prompt_mode,
+                clip_duration_seconds=self._cinematic_clip_duration_seconds(),
             ),
         )
 
@@ -569,6 +575,7 @@ class Orchestrator:
                     script_duration_minutes=self._config.script_duration_minutes,
                     script_style=self._config.script_style,
                     visual_prompt_mode=self._config.visual_prompt_mode,
+                    clip_duration_seconds=self._cinematic_clip_duration_seconds(),
                 ),
             )
             if script.asset_url:
@@ -1170,6 +1177,7 @@ class Orchestrator:
                         script_duration_minutes=self._config.script_duration_minutes,
                         script_style=self._config.script_style,
                         visual_prompt_mode=self._config.visual_prompt_mode,
+                        clip_duration_seconds=self._cinematic_clip_duration_seconds(),
                     ),
                 )
                 await self._update_calendar_status(
@@ -1810,6 +1818,7 @@ class Orchestrator:
                 script_duration_minutes=self._config.script_duration_minutes,
                 script_style=self._config.script_style,
                 visual_prompt_mode=self._config.visual_prompt_mode,
+                clip_duration_seconds=self._cinematic_clip_duration_seconds(),
             ),
         )
 

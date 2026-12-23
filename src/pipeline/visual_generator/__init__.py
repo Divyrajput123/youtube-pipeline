@@ -80,7 +80,7 @@ _FFMPEG_RESOLUTION: str = "1920x1080"
 _FALLBACK_CLIP_DURATION_S: int = 3  # seconds for a still-image fallback clip
 # NOTE: Do NOT add a _CLIP_DEFAULT_DURATION_S constant here.
 # Clip duration is always read from ViewmaxMCPClient.CLIP_DURATION so there
-# is exactly one source of truth per provider (kling=5, minimax_h3=15).
+# is exactly one source of truth per provider (kling=5, minimax_h3=6, seedance=30).
 # Using a module-level constant causes silent duration mismatches when the
 # provider is switched — the constant gets stale while CLIP_DURATION is updated.
 
@@ -214,6 +214,15 @@ def _generate_placeholder_clip_jpeg(prompt: str) -> bytes:
     return buf.getvalue()
 
 
+_SEEDANCE_API_BASE = "https://api.runpod.ai/v2/tdq07exynr7zux"
+_SEEDANCE_RESOLUTIONS = {
+    "480p": (854, 480),
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+    "4k": (3840, 2160),
+}
+
+
 # ---------------------------------------------------------------------------
 # ViewmaxMCPClient — production stub
 # ---------------------------------------------------------------------------
@@ -224,8 +233,9 @@ class ViewmaxMCPClient:
 
     ``"kling"`` uses Kling's text-to-video API; ``"runpod"`` uses the
     configured LTX-Video RunPod server; ``"minimax_h3"`` uses the MiniMax H3
-    model on a RunPod serverless endpoint (15s clips, 768p, native audio).
-    Both credentials may remain configured, but this client calls only the
+    model on a RunPod serverless endpoint (6s clips, 768p, native audio);
+    ``"seedance"`` uses Seedance 2.5 text-to-video on Runpod (30s clips).
+    Credentials may remain configured, but this client calls only the
     selected provider.
     """
 
@@ -233,10 +243,10 @@ class ViewmaxMCPClient:
     CLIP_WIDTH: int = 1280
     CLIP_HEIGHT: int = 720
 
-    def __init__(self, provider: Literal["kling", "minimax_h3"] = "minimax_h3") -> None:
-        if provider not in {"kling", "minimax_h3"}:
+    def __init__(self, provider: Literal["kling", "minimax_h3", "seedance"] = "minimax_h3") -> None:
+        if provider not in {"kling", "minimax_h3", "seedance"}:
             raise ValueError(
-                "visual_video_provider must be 'kling' or 'minimax_h3', "
+                "visual_video_provider must be 'kling', 'minimax_h3', or 'seedance', "
                 f"got {provider!r}."
             )
 
@@ -274,6 +284,33 @@ class ViewmaxMCPClient:
                     "ViewmaxMCPClient: MiniMax H3 selected but not configured — "
                     "using placeholder clips."
                 )
+        elif provider == "seedance":
+            # One Seedance 2.5 generation can be up to 30s, so a full video is
+            # a handful of clips instead of dozens of 6s H3 cuts.
+            self.CLIP_DURATION = 30
+            self._seedance_api_key = os.environ.get("RUNPOD_API_KEY", "").strip()
+            resolution = os.environ.get("SEEDANCE_RESOLUTION", "720p").strip().lower()
+            if resolution not in _SEEDANCE_RESOLUTIONS:
+                raise ValueError(
+                    "SEEDANCE_RESOLUTION must be '480p', '720p', '1080p', or '4k', "
+                    f"got {resolution!r}."
+                )
+            self._seedance_resolution = resolution
+            self.CLIP_WIDTH, self.CLIP_HEIGHT = _SEEDANCE_RESOLUTIONS[resolution]
+            if self._seedance_api_key:
+                logger.info(
+                    "ViewmaxMCPClient: selected Seedance 2.5 (30s clips, %s)",
+                    self._seedance_resolution,
+                )
+            elif is_production_mode():
+                raise ValueError(
+                    "visual_video_provider='seedance' requires RUNPOD_API_KEY in production mode."
+                )
+            else:
+                logger.warning(
+                    "ViewmaxMCPClient: Seedance selected but RUNPOD_API_KEY is not configured — "
+                    "using placeholder clips."
+                )
         elif provider == "kling":
             if self._api_key:
                 logger.info("ViewmaxMCPClient: selected Kling AI API (model=%s)", self._model)
@@ -308,6 +345,32 @@ class ViewmaxMCPClient:
                     raise
                 logger.warning(
                     "ViewmaxMCPClient: Kling failed ('%s'): %s — using placeholder.",
+                    prompt[:60],
+                    exc,
+                )
+                return _generate_placeholder_clip_jpeg(prompt)
+
+        if self._provider == "seedance":
+            if not getattr(self, "_seedance_api_key", ""):
+                return _generate_placeholder_clip_jpeg(prompt)
+            try:
+                return await self._call_seedance(prompt, duration_seconds, seed)
+            except KlingContentModerationError:
+                raise
+            except Exception as exc:
+                exc_str = str(exc)
+                if (
+                    "401" in exc_str
+                    or "402" in exc_str
+                    or "429" in exc_str
+                    or "balance" in exc_str.lower()
+                    or "quota" in exc_str.lower()
+                ):
+                    raise
+                if is_production_mode():
+                    raise
+                logger.warning(
+                    "ViewmaxMCPClient: Seedance failed ('%s'): %s — using placeholder.",
                     prompt[:60],
                     exc,
                 )
@@ -412,6 +475,100 @@ class ViewmaxMCPClient:
                     continue
 
         raise RuntimeError(f"Kling task {task_id} timed out after 10 minutes")
+
+    async def _call_seedance(self, prompt: str, duration_seconds: int = 30, seed: int = -1) -> bytes:
+        """Generate one Seedance 2.5 clip on Runpod and return MP4 bytes."""
+        import httpx  # noqa: PLC0415
+
+        # Keep the full prompt. Narration prompts are short, and cinematic
+        # briefs must not be cut at the 350-character Kling limit.
+        clean_prompt = self._clean_prompt(prompt, is_cinematic=True)
+        duration = max(4, min(30, int(duration_seconds or self.CLIP_DURATION)))
+        logger.info(
+            "ViewmaxMCPClient: Seedance 2.5 generating %ss %s '%s'",
+            duration,
+            self._seedance_resolution,
+            clean_prompt[:80],
+        )
+        headers = {
+            "Authorization": f"Bearer {self._seedance_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "input": {
+                "prompt": clean_prompt,
+                "duration": duration,
+                "resolution": self._seedance_resolution,
+                "aspect_ratio": "16:9",
+                "generate_audio": True,
+                "seed": seed,
+            },
+            # A 30s clip has taken about 25 minutes. The default endpoint
+            # timeout is shorter than that.
+            "policy": {"executionTimeout": 3600000},
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{_SEEDANCE_API_BASE}/run",
+                headers=headers,
+                json=payload,
+            )
+            resp.raise_for_status()
+            submitted = resp.json()
+        task_id = submitted.get("id")
+        if not task_id:
+            raise RuntimeError(f"Seedance submit returned no job id: {submitted}")
+        logger.info("ViewmaxMCPClient: Seedance task submitted %s", task_id)
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for attempt in range(300):
+                await asyncio.sleep(10)
+                try:
+                    poll = await client.get(
+                        f"{_SEEDANCE_API_BASE}/status/{task_id}",
+                        headers=headers,
+                    )
+                    poll.raise_for_status()
+                    result = poll.json()
+                except Exception as poll_exc:
+                    logger.warning(
+                        "ViewmaxMCPClient: Seedance poll %d failed (%s) — retrying",
+                        attempt + 1,
+                        poll_exc,
+                    )
+                    continue
+
+                status = result.get("status", "")
+                if attempt == 0 or status not in {"IN_QUEUE", "IN_PROGRESS"}:
+                    logger.info(
+                        "ViewmaxMCPClient: Seedance task %s status=%s (attempt %d)",
+                        task_id,
+                        status,
+                        attempt + 1,
+                    )
+                if status == "COMPLETED":
+                    output = result.get("output") or {}
+                    video_url = output.get("result") if isinstance(output, dict) else None
+                    if not video_url:
+                        raise RuntimeError(f"Seedance task {task_id} completed without a video URL")
+                    logger.info(
+                        "ViewmaxMCPClient: Seedance cost=%s, downloading",
+                        output.get("cost"),
+                    )
+                    video_resp = await client.get(video_url, timeout=120.0)
+                    video_resp.raise_for_status()
+                    logger.info(
+                        "ViewmaxMCPClient: Seedance received %d bytes of MP4",
+                        len(video_resp.content),
+                    )
+                    return video_resp.content
+                if status in {"FAILED", "CANCELLED", "TIMED_OUT"}:
+                    msg = str(result.get("error") or status)
+                    if any(word in msg.lower() for word in ("sensitive", "flagged", "moderat", "policy")):
+                        raise KlingContentModerationError(f"Seedance task {task_id} failed: {msg}")
+                    raise RuntimeError(f"Seedance task {task_id} failed: {msg}")
+
+        raise RuntimeError(f"Seedance task {task_id} timed out after 50 minutes")
 
     async def _extract_last_frame(self, mp4_bytes: bytes) -> Optional[bytes]:
         """Extract the last frame of an MP4 clip as JPEG bytes using ffmpeg.
@@ -1230,6 +1387,17 @@ async def _generate_kids_scene_description(
         )
 
 
+def _cinematic_shot_timestamps(clip_duration: int) -> tuple[str, str]:
+    """Return shot-2 and shot-3 timestamps scaled to the clip length."""
+    duration = max(4, int(clip_duration or 6))
+    if duration <= 8:
+        shot2_s, shot3_s = 2, 4
+    else:
+        shot2_s = max(2, round(duration / 3))
+        shot3_s = max(shot2_s + 1, round(duration * 2 / 3))
+    return f"00:{shot2_s:02d}.000", f"00:{shot3_s:02d}.000"
+
+
 async def _generate_cinematic_t2va_brief(
     segment: _Segment,
     clip_num: int,
@@ -1237,6 +1405,7 @@ async def _generate_cinematic_t2va_brief(
     scene_state: dict,
     script_topic: str,
     character_descs: Optional[dict],
+    clip_duration: int = 6,
 ) -> str:
     """Convert a cinematic screenplay segment into an H3 T2VA production brief.
 
@@ -1318,6 +1487,8 @@ async def _generate_cinematic_t2va_brief(
     else:
         camera = camera_moves[clip_num % len(camera_moves)]
 
+    shot2_at, shot3_at = _cinematic_shot_timestamps(clip_duration)
+
     # Style prefix
     style = (
         "Ultra-realistic live-action cinematic style, Hollywood blockbuster IMAX, "
@@ -1349,7 +1520,7 @@ async def _generate_cinematic_t2va_brief(
         # Cut to reaction / speaker 2
         if line2 and s2_desc:
             shot_body += (
-                f"[Shot 2] At 00:02.000, the camera cuts to {s2_desc}, already moving. "
+                f"[Shot 2] At {shot2_at}, the camera cuts to {s2_desc}, already moving. "
                 f"The {s2_desc.split(',')[0].strip()} with a {s2_voice} (S2) replies: "
                 f"<d>[English] {line2}</d> "
                 f"Their lips close fully. "
@@ -1361,7 +1532,7 @@ async def _generate_cinematic_t2va_brief(
         # Add action continuation
         if action_desc:
             shot_body += (
-                f"[Shot 3] At 00:04.000, the camera cuts as the action continues: {action_desc}"
+                f"[Shot 3] At {shot3_at}, the camera cuts as the action continues: {action_desc}"
             )
 
         soundscape = sound_desc or (
@@ -1380,9 +1551,9 @@ async def _generate_cinematic_t2va_brief(
         shot_body = (
             f"[Shot 1] {style}. {slug}. {damage_desc}. "
             f"{action}. {camera}. "
-            f"[Shot 2] At 00:02.000, the camera cuts to a wide shot as the shockwave "
+            f"[Shot 2] At {shot2_at}, the camera cuts to a wide shot as the shockwave "
             f"tears outward, debris flying in all directions, energy crackling. "
-            f"[Shot 3] At 00:04.000, the camera cuts as the next blow is already landing — "
+            f"[Shot 3] At {shot3_at}, the camera cuts as the next blow is already landing — "
             f"debris still in the air, nobody standing still."
         )
 
@@ -1497,6 +1668,7 @@ async def _generate_video_prompt_with_claude(
     character_descs: Optional[dict] = None,
     visual_prompt_mode: str = "narration",
     script_style: str = "cinematic_storytelling",
+    clip_duration: int = 6,
 ) -> str:
     """Use Claude to generate an optimized video prompt with scene continuity.
 
@@ -1519,6 +1691,7 @@ async def _generate_video_prompt_with_claude(
             scene_state=scene_state or {},
             script_topic=script_topic,
             character_descs=character_descs,
+            clip_duration=clip_duration,
         )
 
     # ------------------------------------------------------------------
@@ -2573,6 +2746,7 @@ class Visual_Generator:
                 script_topic=script_topic,
                 character_descs=character_descs,
                 visual_prompt_mode="cinematic",
+                clip_duration=int(getattr(self._viewmax, "CLIP_DURATION", 6)),
             )
             prompts.append(prompt)
 
@@ -2583,8 +2757,13 @@ class Visual_Generator:
         last_frame_filename: Optional[str] = None  # None for clip 1 (pure T2V)
 
         # Need the ComfyUI URL to upload frames — derive it here
+        _provider = getattr(self._viewmax, "_provider", "")
         _pod_id = os.environ.get("RUNPOD_H3_POD_ID", "").strip()
-        _comfyui_url = f"https://{_pod_id}-8188.proxy.runpod.net" if _pod_id else ""
+        _comfyui_url = (
+            f"https://{_pod_id}-8188.proxy.runpod.net"
+            if _provider == "minimax_h3" and _pod_id
+            else ""
+        )
 
         for clip_idx, (segment, prompt) in enumerate(zip(segments, prompts)):
             logger.info(
@@ -2599,7 +2778,7 @@ class Visual_Generator:
             # _generate_single_clip → generate_clip → _call_minimax_h3
             # The cleanest path: temporarily set first_frame on the client before calling.
             # Use a context-safe approach: pass via a per-call attribute.
-            if hasattr(self._viewmax, "_call_minimax_h3"):
+            if _provider == "minimax_h3" and hasattr(self._viewmax, "_call_minimax_h3"):
                 self._viewmax._next_first_frame = last_frame_filename
             else:
                 self._viewmax._next_first_frame = None
@@ -2651,7 +2830,7 @@ class Visual_Generator:
             # Brief cooldown between clips to allow H3 pod GPU to fully reset.
             # Prevents alternating clip failures caused by VRAM not being freed
             # before the next generation request arrives.
-            if clip_idx < total_clips - 1:
+            if _provider == "minimax_h3" and clip_idx < total_clips - 1:
                 logger.info(
                     "Visual_Generator [cinematic]: clip %d done — waiting 15s for pod cooldown",
                     clip_idx + 1,
@@ -2720,8 +2899,13 @@ class Visual_Generator:
         results: list[ClipResult] = []
         last_frame_filename: Optional[str] = None
 
+        _provider = getattr(self._viewmax, "_provider", "")
         _pod_id = os.environ.get("RUNPOD_H3_POD_ID", "").strip()
-        _comfyui_url = f"https://{_pod_id}-8188.proxy.runpod.net" if _pod_id else ""
+        _comfyui_url = (
+            f"https://{_pod_id}-8188.proxy.runpod.net"
+            if _provider == "minimax_h3" and _pod_id
+            else ""
+        )
 
         for clip_idx, ((seg_idx, segment, _), prompt) in enumerate(zip(clip_tasks, prompts)):
             logger.info(
@@ -2730,7 +2914,7 @@ class Visual_Generator:
                 f" [chaining from clip {clip_idx}]" if last_frame_filename else " [first clip]",
             )
 
-            if hasattr(self._viewmax, "_call_minimax_h3"):
+            if _provider == "minimax_h3" and hasattr(self._viewmax, "_call_minimax_h3"):
                 self._viewmax._next_first_frame = last_frame_filename
             else:
                 self._viewmax._next_first_frame = None
@@ -2747,7 +2931,7 @@ class Visual_Generator:
             # Brief cooldown between clips to allow H3 pod GPU to fully reset.
             # Without this, alternating clips fail because the pod hasn't freed
             # VRAM from the previous generation before the next request arrives.
-            if clip_idx < total_clips - 1:
+            if _provider == "minimax_h3" and clip_idx < total_clips - 1:
                 logger.info(
                     "Visual_Generator [kids_rhyming]: clip %d done — waiting 15s for pod cooldown",
                     clip_idx + 1,
@@ -2797,7 +2981,14 @@ class Visual_Generator:
         """
         _CLIP_DUR: float = float(getattr(self._viewmax, "CLIP_DURATION", 10))
         provider = getattr(self._viewmax, "_provider", "kling")
-        _MAX_CONCURRENT: int = 1 if provider == "minimax_h3" else 5
+        if provider == "minimax_h3":
+            _MAX_CONCURRENT = 1
+        elif provider == "seedance":
+            # Each 30s job can run for tens of minutes. Two at a time keeps a
+            # full video moving without flooding the public endpoint.
+            _MAX_CONCURRENT = 2
+        else:
+            _MAX_CONCURRENT = 5
 
         # Character descriptions — generated once, shared across all clips
         script_body = segments[0].body if segments else ""

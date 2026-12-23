@@ -24,9 +24,10 @@ nano .env
 
 ## Video Provider Toggle
 
-Set `visual_video_provider` in `config.json` to `"kling"` or `"runpod"`. Keep
-both provider credentials in `.env` if you want to switch later; only the
-selected provider is called. The default is `"kling"`.
+Set `visual_video_provider` in `config.json` to `"minimax_h3"` or `"seedance"`.
+`"kling"` is also accepted. Keep the credentials for each provider in `.env`;
+only the selected provider is called. Seedance 2.5 uses `RUNPOD_API_KEY` and
+optional `SEEDANCE_RESOLUTION` (`480p`, `720p`, `1080p`, or `4k`; default `720p`).
 
 ## Security Notes
 

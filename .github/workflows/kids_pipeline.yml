@@ -34,6 +34,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read video provider
+        run: |
+          PROVIDER=$(python3 -c "import json; print(json.load(open('config_kids.json')).get('visual_video_provider','minimax_h3'))")
+          echo "VIDEO_PROVIDER=${PROVIDER}" >> "$GITHUB_ENV"
+          echo "Video provider: ${PROVIDER}"
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -74,6 +80,11 @@ jobs:
             echo "IDEOGRAM_API_KEY=${{ secrets.IDEOGRAM_API_KEY }}"
             echo "RUNPOD_API_KEY=${{ secrets.RUNPOD_API_KEY }}"
             echo "RUNPOD_H3_POD_ID=${{ secrets.RUNPOD_H3_POD_ID }}"
+            SEEDANCE_RESOLUTION_VAL="${{ secrets.SEEDANCE_RESOLUTION }}"
+            if [ -z "$SEEDANCE_RESOLUTION_VAL" ]; then
+              SEEDANCE_RESOLUTION_VAL="720p"
+            fi
+            echo "SEEDANCE_RESOLUTION=${SEEDANCE_RESOLUTION_VAL}"
             echo "KLING_API_KEY=${{ secrets.KLING_API_KEY }}"
             echo "KLING_MODEL=${KLING_MODEL_VAL}"
             echo "GOOGLE_CLOUD_API_KEY=${{ secrets.KIDS_GOOGLE_CLOUD_API_KEY }}"
@@ -96,7 +107,7 @@ jobs:
           echo "✅ Kids channel .env created ($(wc -l < .env) lines)"
 
       - name: Start MiniMax H3 Pod
-        if: env.RUNPOD_H3_POD_ID != ''
+        if: env.RUNPOD_H3_POD_ID != '' && env.VIDEO_PROVIDER == 'minimax_h3'
         run: |
           echo "🚀 Starting MiniMax H3 Pod for kids channel..."
           PYTHONPATH=src python runpod_server/minimax_h3/pod_manager.py start
@@ -140,7 +151,7 @@ jobs:
           PYTHONUNBUFFERED: 1
 
       - name: Stop MiniMax H3 Pod (always)
-        if: always() && env.RUNPOD_H3_POD_ID != ''
+        if: always() && env.RUNPOD_H3_POD_ID != '' && env.VIDEO_PROVIDER == 'minimax_h3'
         run: |
           echo "🛑 Stopping H3 Pod..."
           PYTHONPATH=src python runpod_server/minimax_h3/pod_manager.py stop || true
