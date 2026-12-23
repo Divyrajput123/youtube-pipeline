@@ -223,6 +223,46 @@ _SEEDANCE_RESOLUTIONS = {
 }
 
 
+def _drive_direct_image_url(share_url: str) -> Optional[str]:
+    """Turn a Drive share URL into a direct image URL Seedance can fetch."""
+    match = re.search(r"/d/([^/]+)", share_url or "")
+    if not match:
+        return None
+    return f"https://lh3.googleusercontent.com/d/{match.group(1)}"
+
+
+def _seedance_request_input(
+    prompt: str,
+    duration: int,
+    resolution: str,
+    seed: int,
+    reference_images: Optional[list[str]] = None,
+    reference_videos: Optional[list[str]] = None,
+) -> dict:
+    """Build the Seedance 2.5 T2V input, including continuity references."""
+    images = [url for url in (reference_images or []) if url]
+    videos = [url for url in (reference_videos or []) if url]
+    guided_prompt = prompt
+    if images or videos:
+        guided_prompt = (
+            f"{prompt} Continue the same characters, wardrobe, location, and lighting "
+            "from [Image1] and [Video1]. Start from the end of the previous shot."
+        )
+    payload = {
+        "prompt": guided_prompt,
+        "duration": duration,
+        "resolution": resolution,
+        "aspect_ratio": "16:9",
+        "generate_audio": True,
+        "seed": seed,
+    }
+    if images:
+        payload["reference_images"] = images
+    if videos:
+        payload["reference_videos"] = videos
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # ViewmaxMCPClient — production stub
 # ---------------------------------------------------------------------------
@@ -297,6 +337,9 @@ class ViewmaxMCPClient:
                 )
             self._seedance_resolution = resolution
             self.CLIP_WIDTH, self.CLIP_HEIGHT = _SEEDANCE_RESOLUTIONS[resolution]
+            self._next_reference_images: list[str] = []
+            self._next_reference_videos: list[str] = []
+            self._last_seedance_video_url: Optional[str] = None
             if self._seedance_api_key:
                 logger.info(
                     "ViewmaxMCPClient: selected Seedance 2.5 (30s clips, %s)",
@@ -354,7 +397,15 @@ class ViewmaxMCPClient:
             if not getattr(self, "_seedance_api_key", ""):
                 return _generate_placeholder_clip_jpeg(prompt)
             try:
-                return await self._call_seedance(prompt, duration_seconds, seed)
+                reference_images = list(getattr(self, "_next_reference_images", []) or [])
+                reference_videos = list(getattr(self, "_next_reference_videos", []) or [])
+                return await self._call_seedance(
+                    prompt,
+                    duration_seconds,
+                    seed,
+                    reference_images=reference_images,
+                    reference_videos=reference_videos,
+                )
             except KlingContentModerationError:
                 raise
             except Exception as exc:
@@ -367,6 +418,32 @@ class ViewmaxMCPClient:
                     or "quota" in exc_str.lower()
                 ):
                     raise
+                if reference_images or reference_videos:
+                    logger.warning(
+                        "ViewmaxMCPClient: Seedance reference job failed (%s) — retrying without references",
+                        exc,
+                    )
+                    try:
+                        return await self._call_seedance(
+                            prompt,
+                            duration_seconds,
+                            seed,
+                            reference_images=[],
+                            reference_videos=[],
+                        )
+                    except KlingContentModerationError:
+                        raise
+                    except Exception as retry_exc:
+                        exc = retry_exc
+                        exc_str = str(retry_exc)
+                        if (
+                            "401" in exc_str
+                            or "402" in exc_str
+                            or "429" in exc_str
+                            or "balance" in exc_str.lower()
+                            or "quota" in exc_str.lower()
+                        ):
+                            raise
                 if is_production_mode():
                     raise
                 logger.warning(
@@ -476,7 +553,14 @@ class ViewmaxMCPClient:
 
         raise RuntimeError(f"Kling task {task_id} timed out after 10 minutes")
 
-    async def _call_seedance(self, prompt: str, duration_seconds: int = 30, seed: int = -1) -> bytes:
+    async def _call_seedance(
+        self,
+        prompt: str,
+        duration_seconds: int = 30,
+        seed: int = -1,
+        reference_images: Optional[list[str]] = None,
+        reference_videos: Optional[list[str]] = None,
+    ) -> bytes:
         """Generate one Seedance 2.5 clip on Runpod and return MP4 bytes."""
         import httpx  # noqa: PLC0415
 
@@ -485,24 +569,26 @@ class ViewmaxMCPClient:
         clean_prompt = self._clean_prompt(prompt, is_cinematic=True)
         duration = max(4, min(30, int(duration_seconds or self.CLIP_DURATION)))
         logger.info(
-            "ViewmaxMCPClient: Seedance 2.5 generating %ss %s '%s'",
+            "ViewmaxMCPClient: Seedance 2.5 generating %ss %s '%s' refs=%d images, %d videos",
             duration,
             self._seedance_resolution,
             clean_prompt[:80],
+            len(reference_images or []),
+            len(reference_videos or []),
         )
         headers = {
             "Authorization": f"Bearer {self._seedance_api_key}",
             "Content-Type": "application/json",
         }
         payload = {
-            "input": {
-                "prompt": clean_prompt,
-                "duration": duration,
-                "resolution": self._seedance_resolution,
-                "aspect_ratio": "16:9",
-                "generate_audio": True,
-                "seed": seed,
-            },
+            "input": _seedance_request_input(
+                clean_prompt,
+                duration,
+                self._seedance_resolution,
+                seed,
+                reference_images=reference_images,
+                reference_videos=reference_videos,
+            ),
             # A 30s clip has taken about 25 minutes. The default endpoint
             # timeout is shorter than that.
             "policy": {"executionTimeout": 3600000},
@@ -561,6 +647,7 @@ class ViewmaxMCPClient:
                         "ViewmaxMCPClient: Seedance received %d bytes of MP4",
                         len(video_resp.content),
                     )
+                    self._last_seedance_video_url = video_url
                     return video_resp.content
                 if status in {"FAILED", "CANCELLED", "TIMED_OUT"}:
                     msg = str(result.get("error") or status)
@@ -2448,6 +2535,10 @@ class Visual_Generator:
                 clips failed to upload, etc.).
         """
         logger.info("Visual_Generator.generate started for video_id=%s", video_id)
+        if getattr(self._viewmax, "_provider", "") == "seedance":
+            self._viewmax._next_reference_images = []
+            self._viewmax._next_reference_videos = []
+            self._viewmax._last_seedance_video_url = None
 
         # ---- 1. Parse segments ------------------------------------------
         segments = _parse_segments(script.content)
@@ -2984,9 +3075,9 @@ class Visual_Generator:
         if provider == "minimax_h3":
             _MAX_CONCURRENT = 1
         elif provider == "seedance":
-            # Each 30s job can run for tens of minutes. Two at a time keeps a
-            # full video moving without flooding the public endpoint.
-            _MAX_CONCURRENT = 2
+            # Serial generation so clip N can pass its last frame and video
+            # into clip N+1 as Seedance reference_images / reference_videos.
+            _MAX_CONCURRENT = 1
         else:
             _MAX_CONCURRENT = 5
 
@@ -3080,6 +3171,41 @@ class Visual_Generator:
         )
         return list(clip_results)
 
+    async def _prepare_seedance_continuity(
+        self,
+        mp4_bytes: bytes,
+        video_id: str,
+        segment_index: int,
+    ) -> None:
+        """Publish the finished clip so the next Seedance job can reference it."""
+        video_url = getattr(self._viewmax, "_last_seedance_video_url", None)
+        image_url: Optional[str] = None
+        frame_jpeg = await self._viewmax._extract_last_frame(mp4_bytes)
+        if frame_jpeg:
+            try:
+                share_url = await self._asset_store.write(
+                    video_id=video_id,
+                    subfolder=SubFolder.VIDEOS,
+                    filename=f"seedance_ref_{segment_index:02d}.jpg",
+                    content=frame_jpeg,
+                )
+                image_url = _drive_direct_image_url(share_url)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Visual_Generator: Seedance reference frame upload failed for clip %d: %s",
+                    segment_index + 1,
+                    exc,
+                )
+
+        self._viewmax._next_reference_images = [image_url] if image_url else []
+        self._viewmax._next_reference_videos = [video_url] if video_url else []
+        logger.info(
+            "Visual_Generator: Seedance clip %d continuity refs image=%s video=%s",
+            segment_index + 1,
+            bool(image_url),
+            bool(video_url),
+        )
+
     async def _generate_single_clip(
         self,
         segment_index: int,
@@ -3131,11 +3257,17 @@ class Visual_Generator:
                     video_id,
                     attempt,
                 )
-                return ClipResult(
+                result = ClipResult(
                     segment_index=segment_index,
                     mp4_bytes=mp4_bytes,
                     is_fallback=mp4_bytes.startswith(b"\xff\xd8"),
                 )
+                if (
+                    getattr(self._viewmax, "_provider", "") == "seedance"
+                    and not result.is_fallback
+                ):
+                    await self._prepare_seedance_continuity(result.mp4_bytes, video_id, segment_index)
+                return result
             except KlingContentModerationError as exc:
                 last_exc = exc
                 if attempt >= _CLIP_RETRY_ATTEMPTS or moderation_rephrase_attempted:

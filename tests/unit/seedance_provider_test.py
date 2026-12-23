@@ -17,7 +17,12 @@ from pipeline.models import (
     VisualStyle,
 )
 from pipeline.script_writer import _build_cinematic_generation_prompt
-from pipeline.visual_generator import ViewmaxMCPClient, _cinematic_shot_timestamps
+from pipeline.visual_generator import (
+    ViewmaxMCPClient,
+    _cinematic_shot_timestamps,
+    _drive_direct_image_url,
+    _seedance_request_input,
+)
 
 
 def test_seedance_provider_uses_30_second_clips(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -118,3 +123,39 @@ def test_seedance_cinematic_prompt_uses_30_second_scenes() -> None:
 
     assert "one 30-second clip" in prompt
     assert "Write 4 scenes" in prompt
+
+
+def test_seedance_first_clip_omits_references() -> None:
+    payload = _seedance_request_input("A rooftop fight.", 30, "720p", -1)
+    assert "reference_images" not in payload
+    assert "reference_videos" not in payload
+    assert payload["prompt"] == "A rooftop fight."
+    assert payload["duration"] == 30
+    assert payload["resolution"] == "720p"
+    assert payload["seed"] == -1
+
+
+def test_seedance_later_clip_sends_image_and_video_references() -> None:
+    image = "https://lh3.googleusercontent.com/d/abc123"
+    video = "https://example.runpod.net/clip1.mp4"
+    payload = _seedance_request_input(
+        "Continue the fight.",
+        30,
+        "720p",
+        -1,
+        reference_images=[image],
+        reference_videos=[video],
+    )
+    assert payload["reference_images"] == [image]
+    assert payload["reference_videos"] == [video]
+    assert "[Image1]" in payload["prompt"]
+    assert "[Video1]" in payload["prompt"]
+    assert payload["prompt"].startswith("Continue the fight.")
+
+
+def test_drive_share_url_becomes_direct_image_url() -> None:
+    assert (
+        _drive_direct_image_url("https://drive.google.com/file/d/FILEID123/view")
+        == "https://lh3.googleusercontent.com/d/FILEID123"
+    )
+    assert _drive_direct_image_url("") is None
