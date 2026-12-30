@@ -502,6 +502,31 @@ _SCREENPLAY_FIELD_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SCENE_HEADING_RE = re.compile(r"^#{2,3}\s+.+$", re.MULTILINE)
+_PRODUCTION_NOTE_RE = re.compile(
+    r"\b("
+    r"cut(?:s|ting)? before resolution|"
+    r"unresolved ending|"
+    r"cold open|"
+    r"peak line|"
+    r"leave them wanting more|"
+    r"smash cut|"
+    r"fade (?:in|out|to black)|"
+    r"camera (?:cuts?|whip-pans?|crash-zooms?)|"
+    r"production note|"
+    r"stage direction"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _speakable_dialogue(text: str) -> str:
+    """Keep character dialogue and drop screenplay production notes."""
+    cleaned = (text or "").strip().strip("\"'")
+    if not cleaned:
+        return ""
+    if _PRODUCTION_NOTE_RE.search(cleaned):
+        return ""
+    return cleaned
 
 
 def screenplay_scene_speech(content: str) -> list[str]:
@@ -529,10 +554,12 @@ def screenplay_scene_speech(content: str) -> list[str]:
             for match in _SCREENPLAY_FIELD_RE.finditer(body)
         }
         parts: list[str] = []
-        if fields.get("LINE1"):
-            parts.append(fields["LINE1"])
-        if fields.get("LINE2"):
-            parts.append(fields["LINE2"])
+        line1 = _speakable_dialogue(fields.get("LINE1", ""))
+        line2 = _speakable_dialogue(fields.get("LINE2", ""))
+        if line1:
+            parts.append(line1)
+        if line2:
+            parts.append(line2)
         scenes.append(" ".join(parts).strip())
     return scenes
 

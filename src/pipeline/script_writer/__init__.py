@@ -662,7 +662,7 @@ SCREENPLAY RULES (follow ALL of them):
 6. THE PEAK LINE — one line that the entire video builds toward. 
    It reframes everything the viewer thought they knew. It's what they'll quote in comments.
 
-7. UNRESOLVED ENDING — final clip cuts on action, not resolution. Leave them wanting more.
+7. UNRESOLVED ENDING — the last scene ends mid-fight. Do not write a closing speech, recap, or production note.
 
 8. DAMAGE ESCALATION — destruction is already happening in clip 1.
    Clip 1: impact in progress. Clip {total_clips//2}: buildings coming down. Clip {total_clips}: crater still tearing open. Nobody stands in an intact city.
@@ -678,7 +678,7 @@ BEAT: [action OR dialogue]
 [If dialogue:]
 CHAR1: [Character name and appearance: brief visual desc]
 VOICE1: [gender, voice quality, accent]
-LINE1: [spoken line — 3-8 words]
+LINE1: [character dialogue only — 3-8 words. Never a stage direction or production note]
 CHAR2: [Character name and appearance]  (omit if only 1 speaker)
 VOICE2: [gender, voice quality, accent]  (omit if only 1 speaker)
 LINE2: [spoken line]  (omit if only 1 speaker)
@@ -696,13 +696,15 @@ SCENE STRUCTURE for {total_clips} clips (~{duration_min:.0f} min):
 - Scenes 3-{total_clips//2}: ESCALATE — exchanges get sharper, action intensifies, one reveal
 - Scene {total_clips//2 + 1}: PEAK LINE — the single most memorable line of the video
 - Scenes {total_clips//2 + 2}-{total_clips-1}: CLIMAX — maximum destruction, pure action beats
-- Scene {total_clips}: UNRESOLVED — final line or image that cuts before resolution
+- Scene {total_clips}: the fight is still going. End on an unfinished blow or a short character line. Do not write instructions such as "cut before resolution."
 
 Dialogue scenes: {dialogue_clips} total (spread across the structure above)
 Action-only scenes: {action_clips} total (use for escalation and climax)
 
 Make the dialogue CINEMATIC. Each line should feel like it could be a movie poster quote.
 The topic "{topic.title}" should be the BACKDROP — the real story is the characters and their conflict.
+
+LINE1 and LINE2 must be words a character would actually say. Never put camera directions, editing notes, or instructions such as "cut before resolution", "unresolved ending", or "cold open" into LINE1, LINE2, ACTION, REACTION, or SOUND.
 
 Output ONLY the screenplay scenes in the format above. No preamble, no explanation.
 """
@@ -726,6 +728,7 @@ REQUIREMENTS FOR THE REVISED SCREENPLAY:
 - Apply the edit instructions faithfully (change dialogue, swap scenes, adjust tone, etc.)
 - Keep the same number of scenes unless explicitly asked to add/remove
 - Dialogue lines stay 3-8 words, subtext-driven, no on-the-nose emotion
+- LINE1 and LINE2 must be character dialogue only, never stage directions or production notes
 - Output ONLY the revised screenplay, no preamble, no explanations
 
 CURRENT SCREENPLAY:

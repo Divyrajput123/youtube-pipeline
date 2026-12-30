@@ -473,6 +473,24 @@ SOUND: wind only
     ]
 
 
+def test_screenplay_scene_speech_drops_production_notes() -> None:
+    screenplay = """
+## SCENE 1 — EXT. CRATER - NIGHT
+BEAT: dialogue
+LINE1: You're late.
+LINE2: Cut before resolution.
+
+## SCENE 2 — EXT. CRATER - NIGHT
+BEAT: dialogue
+LINE1: Unresolved ending.
+"""
+    scenes = screenplay_scene_speech(screenplay)
+    assert scenes == [
+        "You're late.",
+        "",
+    ]
+
+
 def _tone_mp3(duration_seconds: float) -> bytes:
     import shutil
     import subprocess

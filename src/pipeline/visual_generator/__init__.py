@@ -1260,19 +1260,39 @@ async def _generate_cinematic_t2va_brief(
         m = _re.search(rf"^{key}:\s*(.+)$", body, _re.MULTILINE | _re.IGNORECASE)
         return m.group(1).strip() if m else ""
 
+    def _without_production_notes(text: str) -> str:
+        cleaned = _re.sub(
+            r"\b("
+            r"cut(?:s|ting)? before resolution|"
+            r"unresolved ending|"
+            r"cold open|"
+            r"peak line|"
+            r"leave them wanting more|"
+            r"smash cut|"
+            r"fade (?:in|out|to black)|"
+            r"production note|"
+            r"stage direction"
+            r")\b",
+            "",
+            text or "",
+            flags=_re.IGNORECASE,
+        )
+        cleaned = _re.sub(r"\bthe clip\b", "", cleaned, flags=_re.IGNORECASE)
+        return _re.sub(r"\s{2,}", " ", cleaned).strip(" -—,.")
+
     beat_type = _field("BEAT").lower()  # "action" or "dialogue"
-    action_desc = _field("ACTION")
-    sound_desc = _field("SOUND")
+    action_desc = _without_production_notes(_field("ACTION"))
+    sound_desc = _without_production_notes(_field("SOUND"))
     music_desc = _field("MUSIC")
     damage_desc = _field("DAMAGE") or "environment shows battle damage"
 
     char1 = _field("CHAR1")
     voice1 = _field("VOICE1")
-    line1 = _field("LINE1")
+    line1 = _without_production_notes(_field("LINE1"))
     char2 = _field("CHAR2")
     voice2 = _field("VOICE2")
-    line2 = _field("LINE2")
-    reaction = _field("REACTION")
+    line2 = _without_production_notes(_field("LINE2"))
+    reaction = _without_production_notes(_field("REACTION"))
 
     if beat_type not in ("action", "dialogue", ""):
         logger.warning(
@@ -1323,6 +1343,11 @@ async def _generate_cinematic_t2va_brief(
         "Ultra-realistic live-action cinematic style, Hollywood blockbuster IMAX, "
         "photorealistic 8K, shallow depth of field, film grain, dynamic lighting"
     )
+    silent_performance = (
+        "No character speaks at any point. All visible mouths remain closed "
+        "except for breathing and combat exertion. No narration, dialogue, "
+        "whispering, singing, or spoken words are audible."
+    )
 
     # ---- Build T2VA brief based on beat type --------------------------------
     if beat_type == "dialogue" and (line1 or line2):
@@ -1338,19 +1363,19 @@ async def _generate_cinematic_t2va_brief(
             f"{s1_desc} is already mid-strike against {s2_desc}. {camera}. "
         )
 
-        # Speaker 1 line — visual only. The spoken track is the ElevenLabs voice.
+        # Silent performance only. ElevenLabs reads LINE1/LINE2 later.
         if line1:
             shot_body += (
-                f"The {s1_desc.split(',')[0].strip()} faces {s2_desc} and delivers the line "
-                f"with a closed-mouth pause after the last word. "
+                f"The {s1_desc.split(',')[0].strip()} faces {s2_desc} in silence, "
+                f"mouth closed, jaw set, no spoken words. "
             )
 
         # Cut to reaction / speaker 2
         if line2 and s2_desc:
             shot_body += (
                 f"[Shot 2] At 00:02.000, the camera cuts to {s2_desc}, already moving. "
-                f"The {s2_desc.split(',')[0].strip()} answers with a short head turn "
-                f"and a closed-mouth pause. "
+                f"The {s2_desc.split(',')[0].strip()} answers with a short silent "
+                f"head turn, mouth closed, no spoken words. "
             )
 
         if reaction:
@@ -1370,6 +1395,7 @@ async def _generate_cinematic_t2va_brief(
             "Orchestral score with low brass drones building to a sharp brass accent "
             "at the moment of confrontation"
         )
+        shot_body += silent_performance
 
     else:
         # Action beat — pure visual, no dialogue
@@ -1381,7 +1407,8 @@ async def _generate_cinematic_t2va_brief(
             f"[Shot 2] At 00:02.000, the camera cuts to a wide shot as the shockwave "
             f"tears outward, debris flying in all directions, energy crackling. "
             f"[Shot 3] At 00:04.000, the camera cuts as the next blow is already landing — "
-            f"debris still in the air, nobody standing still."
+            f"debris still in the air, nobody standing still. "
+            f"{silent_performance}"
         )
 
         soundscape = sound_desc or (
@@ -1392,6 +1419,11 @@ async def _generate_cinematic_t2va_brief(
             "Full orchestral and electronic hybrid, driving percussion, "
             "brass hits synchronized to each impact, building relentlessly"
         )
+
+    soundscape = (
+        f"{soundscape} No voices and no speech of any kind. "
+        "Only ambience, impacts, and physical sound effects."
+    )
 
     brief = (
         f"integrated_multimodal_description: {shot_body}\n\n"
@@ -1501,8 +1533,9 @@ async def _generate_video_prompt_with_claude(
     In ``narration`` mode: generic cinematic scene description (current behaviour).
     In ``narration`` + ``kids_rhyming`` script_style: bright, colorful, child-friendly visuals.
     In ``cinematic`` mode: full H3 T2VA production brief with timed shots,
-    speaker IDs, ``<d>[English]...</d>`` dialogue tags, soundscape, and score —
-    parsed from the screenplay segment produced by _build_cinematic_generation_prompt.
+    silent character performance, soundscape, and score — parsed from the
+    screenplay segment produced by _build_cinematic_generation_prompt.
+    Spoken dialogue is added later from the ElevenLabs track.
     """
     import re as _re  # noqa: PLC0415
 
@@ -3256,8 +3289,9 @@ class Visual_Generator:
             # for any remaining audio duration via the tpad filter.
             # -shortest then trims both streams to the MP3 length.
             # Cinematic TTS: keep H3 sound effects and score, then lay the
-            # ElevenLabs voice on top. Native clip audio is ducked so the
-            # narration voice stays intelligible.
+            # ElevenLabs voice on top. Native clip audio is sidechain-ducked
+            # whenever the ElevenLabs voice is speaking, so leftover H3
+            # character speech cannot sit under the narration voice.
             if cinematic_tts:
                 import subprocess as _sp  # noqa: PLC0415
                 import shutil as _sh  # noqa: PLC0415
@@ -3283,7 +3317,7 @@ class Visual_Generator:
                     if _has_audio(clip_path):
                         filter_parts.append(
                             f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-                            f"volume=0.45,apad=whole_dur={seg_dur:.2f},"
+                            f"volume=0.80,apad=whole_dur={seg_dur:.2f},"
                             f"atrim=duration={seg_dur:.2f},asetpts=PTS-STARTPTS[sfx{i}]"
                         )
                     else:
@@ -3297,8 +3331,9 @@ class Visual_Generator:
                     ";".join(filter_parts)
                     + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vout]"
                     + f";{sfx_inputs}concat=n={n_clips}:v=0:a=1[sfx]"
-                    + f";[{n_clips}:a]aformat=sample_rates=44100:channel_layouts=stereo,apad[voice]"
-                    + ";[sfx][voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                    + f";[{n_clips}:a]aformat=sample_rates=44100:channel_layouts=stereo,apad,asplit=2[voice_sc][voice_mix]"
+                    + ";[sfx][voice_sc]sidechaincompress=threshold=0.02:ratio=12:attack=8:release=220:makeup=1[ducked]"
+                    + ";[ducked][voice_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
                 )
                 cmd += [
                     "-filter_complex", filter_complex,
