@@ -264,9 +264,9 @@ class Orchestrator:
         return self._config.visual_prompt_mode != "kids_rhyming"
 
     def _cinematic_scene_seconds(self) -> float:
-        """H3 cinematic clips are 6s; Kling clips are 5s."""
+        """H3 cinematic clips are 15s; Kling clips are 5s."""
         if self._config.visual_video_provider == "minimax_h3":
-            return 6.0
+            return 15.0
         return 5.0
 
     def _narration_coro(self, script: Script, video_id: str):

@@ -41,7 +41,7 @@ on:
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 360  # 6 hours — serial H3 generation: 12 clips × 4 min = ~1hr + overhead
+    timeout-minutes: 360  # 6 hours — serial H3 generation of 15s clips
     env:
       # Job-level env so if: conditions can evaluate these before steps run
       RUNPOD_H3_POD_ID: ${{ secrets.RUNPOD_H3_POD_ID }}

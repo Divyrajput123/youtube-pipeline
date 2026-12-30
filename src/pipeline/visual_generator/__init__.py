@@ -248,20 +248,20 @@ class ViewmaxMCPClient:
         self._h3_api_key = os.environ.get("RUNPOD_H3_API_KEY", os.environ.get("RUNPOD_API_KEY", "")).strip()
 
         if provider == "minimax_h3":
-            # 6s cuts. A 10s clip of one move reads as slow motion to a
-            # short-attention viewer. H3 accepts 5–15s.
-            self.CLIP_DURATION = 6
+            # H3 accepts 5–15s. Use the full 15s so a cinematic scene can
+            # play as a complete beat instead of a 6s fragment.
+            self.CLIP_DURATION = 15
             self.CLIP_WIDTH = 1366  # 768p 16:9
             self.CLIP_HEIGHT = 768
             self._h3_pod_id = os.environ.get("RUNPOD_H3_POD_ID", "").strip()
             if self._h3_pod_id:
                 logger.info(
-                    "ViewmaxMCPClient: selected MiniMax H3 ComfyUI pod=%s (6s clips, 768p)",
+                    "ViewmaxMCPClient: selected MiniMax H3 ComfyUI pod=%s (15s clips, 768p)",
                     self._h3_pod_id,
                 )
             elif self._h3_endpoint_id and self._h3_api_key:
                 logger.info(
-                    "ViewmaxMCPClient: selected MiniMax H3 endpoint=%s (6s clips, 768p)",
+                    "ViewmaxMCPClient: selected MiniMax H3 endpoint=%s (15s clips, 768p)",
                     self._h3_endpoint_id,
                 )
             elif is_production_mode():
@@ -1373,7 +1373,7 @@ async def _generate_cinematic_t2va_brief(
         # Cut to reaction / speaker 2
         if line2 and s2_desc:
             shot_body += (
-                f"[Shot 2] At 00:02.000, the camera cuts to {s2_desc}, already moving. "
+                f"[Shot 2] At 00:05.000, the camera cuts to {s2_desc}, already moving. "
                 f"The {s2_desc.split(',')[0].strip()} answers with a short silent "
                 f"head turn, mouth closed, no spoken words. "
             )
@@ -1384,7 +1384,7 @@ async def _generate_cinematic_t2va_brief(
         # Add action continuation
         if action_desc:
             shot_body += (
-                f"[Shot 3] At 00:04.000, the camera cuts as the action continues: {action_desc}"
+                f"[Shot 3] At 00:10.000, the camera cuts as the action continues: {action_desc}"
             )
 
         soundscape = sound_desc or (
@@ -1404,9 +1404,9 @@ async def _generate_cinematic_t2va_brief(
         shot_body = (
             f"[Shot 1] {style}. {slug}. {damage_desc}. "
             f"{action}. {camera}. "
-            f"[Shot 2] At 00:02.000, the camera cuts to a wide shot as the shockwave "
+            f"[Shot 2] At 00:05.000, the camera cuts to a wide shot as the shockwave "
             f"tears outward, debris flying in all directions, energy crackling. "
-            f"[Shot 3] At 00:04.000, the camera cuts as the next blow is already landing — "
+            f"[Shot 3] At 00:10.000, the camera cuts as the next blow is already landing — "
             f"debris still in the air, nobody standing still. "
             f"{silent_performance}"
         )
@@ -2711,7 +2711,7 @@ class Visual_Generator:
 
         Rules:
         - Duration-based splitting: each segment gets n clips based on its duration
-          and CLIP_DURATION (6s). A 3-min script with 3 segments → ~30 clips total.
+          and CLIP_DURATION (15s). A 3-min script with 3 segments → ~12 clips total.
         - Always serial — single ComfyUI pod.
         - T2VA brief uses cheerful 3D animation style and narrator voiceover format.
         - Last-frame chaining for environment continuity between clips.
