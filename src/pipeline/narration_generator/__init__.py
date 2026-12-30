@@ -14,7 +14,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import Protocol, runtime_checkable
+from typing import Optional, Protocol, runtime_checkable
 
 from pipeline.asset_store import Asset_Store, AssetStoreError
 from pipeline.config import is_production_mode, require_production_config
@@ -497,6 +497,186 @@ class GoogleCloudTTSFallbackClient:
 # ---------------------------------------------------------------------------
 
 
+_SCREENPLAY_FIELD_RE = re.compile(
+    r"^(BEAT|CHAR1|VOICE1|LINE1|CHAR2|VOICE2|LINE2|REACTION|ACTION|SOUND|MUSIC|DAMAGE)\s*:\s*(.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SCENE_HEADING_RE = re.compile(r"^#{2,3}\s+.+$", re.MULTILINE)
+
+
+def screenplay_scene_speech(content: str) -> list[str]:
+    """Return one speakable line per cinematic scene, preserving scene order.
+
+    Dialogue scenes contribute LINE1 and LINE2. Action scenes stay silent so
+    the H3 sound effects can carry the beat. A scene with no spoken lines
+    stays in the list as an empty string so the later voice track can keep a
+    silent slot of the same clip duration.
+    """
+    headings = list(_SCENE_HEADING_RE.finditer(content or ""))
+    if headings:
+        bodies = []
+        for index, match in enumerate(headings):
+            start = match.end()
+            end = headings[index + 1].start() if index + 1 < len(headings) else len(content)
+            bodies.append(content[start:end].strip())
+    else:
+        bodies = [content or ""]
+
+    scenes: list[str] = []
+    for body in bodies:
+        fields = {
+            match.group(1).upper(): match.group(2).strip()
+            for match in _SCREENPLAY_FIELD_RE.finditer(body)
+        }
+        parts: list[str] = []
+        if fields.get("LINE1"):
+            parts.append(fields["LINE1"])
+        if fields.get("LINE2"):
+            parts.append(fields["LINE2"])
+        scenes.append(" ".join(parts).strip())
+    return scenes
+
+
+def _probe_audio_duration(path: str) -> float:
+    """Return the duration in seconds of an audio file."""
+    import shutil
+    import subprocess
+
+    ffprobe = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe" or "ffprobe"
+    result = subprocess.run(
+        [
+            ffprobe, "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            path,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise NarrationGeneratorError(
+            "Failed to probe cinematic scene audio duration: "
+            + result.stderr[-500:].decode("utf-8", errors="replace")
+        )
+    return float(result.stdout.strip())
+
+
+def _atempo_filter(tempo: float) -> str:
+    """Build an atempo chain. Each stage must stay within 0.5–2.0."""
+    if tempo <= 0:
+        raise NarrationGeneratorError(f"Invalid cinematic speech tempo {tempo!r}.")
+    parts: list[str] = []
+    remaining = tempo
+    while remaining > 2.0 + 1e-6:
+        parts.append("atempo=2.0")
+        remaining /= 2.0
+    while remaining < 0.5 - 1e-6:
+        parts.append("atempo=0.5")
+        remaining /= 0.5
+    parts.append(f"atempo={remaining:.5f}")
+    return ",".join(parts)
+
+
+def _pad_mp3_to_duration(mp3_bytes: bytes, duration_seconds: float) -> bytes:
+    """Fit one scene MP3 into *duration_seconds*.
+
+    Shorter speech is padded with silence. Longer speech is sped up just
+    enough to finish inside the clip, so the line is kept intact.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg" or "ffmpeg"
+    with tempfile.TemporaryDirectory() as tmp:
+        src = f"{tmp}/in.mp3"
+        dst = f"{tmp}/out.mp3"
+        with open(src, "wb") as handle:
+            handle.write(mp3_bytes)
+        source_duration = _probe_audio_duration(src)
+        filters: list[str] = []
+        if source_duration > duration_seconds + 0.02:
+            filters.append(_atempo_filter(source_duration / duration_seconds))
+        filters.append(f"apad=whole_dur={duration_seconds:.3f}")
+        cmd = [
+            ffmpeg, "-y", "-i", src,
+            "-af", ",".join(filters),
+            "-t", f"{duration_seconds:.3f}",
+            "-c:a", "libmp3lame", "-b:a", "128k",
+            dst,
+        ]
+        result = subprocess.run(cmd, capture_output=True, check=False)
+        if result.returncode != 0:
+            raise NarrationGeneratorError(
+                "Failed to pad cinematic scene audio: "
+                + result.stderr[-500:].decode("utf-8", errors="replace")
+            )
+        with open(dst, "rb") as handle:
+            return handle.read()
+
+
+def _concat_mp3s(chunks: list[bytes]) -> bytes:
+    """Concatenate scene MP3s with ffmpeg so the timeline stays exact."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg" or "ffmpeg"
+    with tempfile.TemporaryDirectory() as tmp:
+        list_path = f"{tmp}/concat.txt"
+        with open(list_path, "w", encoding="utf-8") as handle:
+            for index, chunk in enumerate(chunks):
+                part = f"{tmp}/part_{index:03d}.mp3"
+                with open(part, "wb") as part_handle:
+                    part_handle.write(chunk)
+                handle.write(f"file '{part}'\n")
+        dst = f"{tmp}/combined.mp3"
+        cmd = [
+            ffmpeg, "-y", "-f", "concat", "-safe", "0",
+            "-i", list_path, "-c:a", "libmp3lame", "-b:a", "128k", dst,
+        ]
+        result = subprocess.run(cmd, capture_output=True, check=False)
+        if result.returncode != 0:
+            raise NarrationGeneratorError(
+                "Failed to concatenate cinematic scene audio: "
+                + result.stderr[-500:].decode("utf-8", errors="replace")
+            )
+        with open(dst, "rb") as handle:
+            return handle.read()
+
+
+def _silent_mp3(duration_seconds: float) -> bytes:
+    """Build a silent MP3 of *duration_seconds* for a scene with no spoken text."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg" or "ffmpeg"
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = f"{tmp}/silence.mp3"
+        cmd = [
+            ffmpeg, "-y",
+            "-f", "lavfi",
+            "-i", f"anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-t", f"{duration_seconds:.3f}",
+            "-c:a", "libmp3lame", "-b:a", "128k",
+            dst,
+        ]
+        result = subprocess.run(cmd, capture_output=True, check=False)
+        if result.returncode != 0:
+            raise NarrationGeneratorError(
+                "Failed to build silent cinematic scene audio: "
+                + result.stderr[-500:].decode("utf-8", errors="replace")
+            )
+        with open(dst, "rb") as handle:
+            return handle.read()
+
+
 def _split_into_segments(text: str, max_chars: int = MAX_SEGMENT_CHARS) -> list[str]:
     """Split *text* into segments of at most *max_chars* characters.
 
@@ -662,6 +842,8 @@ class Narration_Generator:
         script: Script,
         voice_id: str,
         video_id: str,
+        scene_texts: Optional[list[str]] = None,
+        pad_to_seconds: Optional[float] = None,
     ) -> NarrationAsset:
         """Generate MP3 narration from *script* using ElevenLabs TTS.
 
@@ -701,6 +883,65 @@ class Narration_Generator:
         # Step 2 — Strip all non-speech markup, then split                   #
         # ------------------------------------------------------------------ #
         import re as _re  # noqa: PLC0415
+
+        if scene_texts is not None:
+            if not scene_texts:
+                error_msg = (
+                    f"Narration pre-flight failed for video_id={video_id!r}: "
+                    "cinematic screenplay has no scenes."
+                )
+                logger.error(error_msg)
+                self._notifier.send_failure_alert(
+                    video_id=video_id,
+                    stage_name="narration_generator",
+                    error_message=error_msg,
+                )
+                raise NarrationGeneratorError(error_msg)
+            if not pad_to_seconds or pad_to_seconds <= 0:
+                raise NarrationGeneratorError(
+                    "Cinematic scene narration requires pad_to_seconds > 0."
+                )
+
+            scene_chunks: list[bytes] = []
+            for seg_idx, segment_text in enumerate(scene_texts, start=1):
+                if segment_text.strip():
+                    mp3_chunk = await self._synthesize_with_retry(
+                        segment_text=segment_text.strip(),
+                        voice_id=voice_id,
+                        video_id=video_id,
+                        seg_idx=seg_idx,
+                        total_segs=len(scene_texts),
+                    )
+                    mp3_chunk = _pad_mp3_to_duration(mp3_chunk, pad_to_seconds)
+                else:
+                    mp3_chunk = _silent_mp3(pad_to_seconds)
+                scene_chunks.append(mp3_chunk)
+            combined_mp3 = _concat_mp3s(scene_chunks)
+
+            version = await _probe_next_version(video_id, self._asset_store)
+            filename = f"{video_id}_v{version}.mp3"
+            drive_url = await self._asset_store.write(
+                video_id=video_id,
+                subfolder=SubFolder.NARRATION,
+                filename=filename,
+                content=combined_mp3,
+            )
+            try:
+                await self._content_calendar.update_status(
+                    video_id, PipelineStatus.NARRATION_READY
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise NarrationGeneratorError(
+                    f"Narration_Generator: Content_Calendar status update failed for "
+                    f"video_id={video_id!r}: {exc}"
+                ) from exc
+            return NarrationAsset(
+                video_id=video_id,
+                version=version,
+                mp3_path=filename,
+                asset_url=drive_url,
+                created_at=datetime.now(tz=timezone.utc),
+            )
 
         clean_content = script.content
 

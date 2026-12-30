@@ -211,18 +211,20 @@ async def _run(args: argparse.Namespace) -> None:
         elif args.resume_all:
             # Query Notion for all videos not yet published and resume them.
             # Excludes: SCHEDULED, PUBLISHED, PIPELINE_ERROR, SCRIPT_REJECTED,
-            # VIDEO_REJECTED (handled by resume_pipeline's own guard), and
-            # AWAITING_FINAL_REVIEW / AWAITING_SCRIPT_REVIEW (gate is open —
-            # auto-resume would block waiting for human approval).
+            # and VIDEO_REJECTED (handled by resume_pipeline's own guard).
+            # Review gates stay in the list so resume can wait the same
+            # timeout as narration mode and publish if nobody approves.
             from pipeline.models import PipelineStatus  # noqa: PLC0415
 
             resumable_statuses = [
                 PipelineStatus.SCRIPTING,
+                PipelineStatus.AWAITING_SCRIPT_REVIEW,
                 PipelineStatus.SCRIPT_APPROVED,
                 PipelineStatus.NARRATION_READY,
                 PipelineStatus.GENERATING_VISUALS,
                 PipelineStatus.VISUALS_READY,
                 PipelineStatus.GENERATING_METADATA,
+                PipelineStatus.AWAITING_FINAL_REVIEW,
                 PipelineStatus.APPROVED_FOR_UPLOAD,
                 PipelineStatus.AUTO_APPROVED_FOR_UPLOAD,
                 PipelineStatus.UPLOADING,
@@ -260,10 +262,12 @@ async def _run(args: argparse.Namespace) -> None:
             from pipeline.models import PipelineStatus  # noqa: PLC0415
             resumable_statuses = [
                 PipelineStatus.SCRIPTING,
+                PipelineStatus.AWAITING_SCRIPT_REVIEW,
                 PipelineStatus.SCRIPT_APPROVED,
                 PipelineStatus.NARRATION_READY,
                 PipelineStatus.GENERATING_VISUALS, PipelineStatus.VISUALS_READY,
                 PipelineStatus.GENERATING_METADATA,
+                PipelineStatus.AWAITING_FINAL_REVIEW,
                 PipelineStatus.APPROVED_FOR_UPLOAD, PipelineStatus.AUTO_APPROVED_FOR_UPLOAD,
                 PipelineStatus.UPLOADING,
             ]

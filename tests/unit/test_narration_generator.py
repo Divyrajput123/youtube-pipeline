@@ -26,9 +26,12 @@ from pipeline.narration_generator import (
     MAX_SEGMENT_CHARS,
     Narration_Generator,
     NarrationGeneratorError,
+    _atempo_filter,
+    _pad_mp3_to_duration,
     _probe_next_version,
     _retry_delay_elevenlabs,
     _split_into_segments,
+    screenplay_scene_speech,
 )
 from pipeline.notifier import Notifier
 
@@ -439,3 +442,87 @@ class TestContentCalendarFailure:
             await gen.generate(_make_script(), voice_id="v1", video_id="vid-001")
 
         notifier.send_failure_alert.assert_called_once()
+
+
+def test_screenplay_scene_speech_keeps_one_slot_per_scene() -> None:
+    screenplay = """
+## SCENE 1 — EXT. CRATER - NIGHT
+BEAT: dialogue
+CHAR1: Gojo, white hair, black blindfold
+VOICE1: calm confident male
+LINE1: You're late.
+CHAR2: Sukuna, pink hair, facial tattoos
+VOICE2: cold amused male
+LINE2: I was watching.
+SOUND: wind and distant thunder
+
+## SCENE 2 — EXT. CRATER - NIGHT
+BEAT: action
+ACTION: Hollow Purple tears through the shrine.
+SOUND: explosion
+
+## SCENE 3 — EXT. CRATER - NIGHT
+BEAT: action
+SOUND: wind only
+"""
+    scenes = screenplay_scene_speech(screenplay)
+    assert scenes == [
+        "You're late. I was watching.",
+        "",
+        "",
+    ]
+
+
+def _tone_mp3(duration_seconds: float) -> bytes:
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = Path(tmp) / "tone.mp3"
+        subprocess.check_call(
+            [
+                ffmpeg, "-y", "-f", "lavfi",
+                "-i", f"sine=f=440:d={duration_seconds:.3f}",
+                "-c:a", "libmp3lame", "-b:a", "128k", str(dst),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return dst.read_bytes()
+
+
+def _mp3_duration(mp3_bytes: bytes) -> float:
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "clip.mp3"
+        src.write_bytes(mp3_bytes)
+        out = subprocess.check_output(
+            [
+                ffprobe, "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", str(src),
+            ],
+            text=True,
+        )
+        return float(out.strip())
+
+
+def test_pad_mp3_to_duration_pads_short_speech() -> None:
+    padded = _pad_mp3_to_duration(_tone_mp3(2.2), 6.0)
+    assert abs(_mp3_duration(padded) - 6.0) < 0.05
+
+
+def test_pad_mp3_to_duration_fits_long_speech_without_dropping_the_slot() -> None:
+    fitted = _pad_mp3_to_duration(_tone_mp3(8.5), 6.0)
+    assert abs(_mp3_duration(fitted) - 6.0) < 0.05
+
+
+def test_atempo_filter_chains_above_two_x() -> None:
+    assert _atempo_filter(2.5) == "atempo=2.0,atempo=1.25000"

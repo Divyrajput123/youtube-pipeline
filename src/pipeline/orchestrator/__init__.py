@@ -52,7 +52,7 @@ from pipeline.orchestrator.batch import (
     generate_batch_slots,
     validate_batch_size,
 )
-from pipeline.narration_generator import Narration_Generator
+from pipeline.narration_generator import Narration_Generator, screenplay_scene_speech
 from pipeline.notifier import Notifier
 from pipeline.orchestrator.review_gate import ReviewGate, ReviewGateError
 from pipeline.publisher import Publisher
@@ -258,6 +258,33 @@ class Orchestrator:
         # In-memory log accumulator: list of LogEntry objects for the current run.
         # Flushed to Asset_Store after each stage via _flush_log().
         self._log_entries: list[LogEntry] = []
+
+    def _uses_tts_narration(self) -> bool:
+        """Narration and cinematic modes share the configured ElevenLabs voice."""
+        return self._config.visual_prompt_mode != "kids_rhyming"
+
+    def _cinematic_scene_seconds(self) -> float:
+        """H3 cinematic clips are 6s; Kling clips are 5s."""
+        if self._config.visual_video_provider == "minimax_h3":
+            return 6.0
+        return 5.0
+
+    def _narration_coro(self, script: Script, video_id: str):
+        """Build the TTS coroutine for narration or cinematic mode."""
+        if self._config.visual_prompt_mode == "cinematic":
+            scene_texts = screenplay_scene_speech(script.content)
+            return self._narration_generator.generate(
+                script=script,
+                voice_id=self._config.voice_id,
+                video_id=video_id,
+                scene_texts=scene_texts,
+                pad_to_seconds=self._cinematic_scene_seconds(),
+            )
+        return self._narration_generator.generate(
+            script=script,
+            voice_id=self._config.voice_id,
+            video_id=video_id,
+        )
 
     # ------------------------------------------------------------------
     # Task 16.1 — start_pipeline
@@ -593,32 +620,29 @@ class Orchestrator:
 
         # ------------------------------------------------------------------ #
         # Stage 4: Narration_Generator → NarrationAsset                       #
-        # Skipped in cinematic mode — H3 generates native voice/audio.        #
+        # Narration and cinematic modes use the same ElevenLabs voice_id.     #
+        # Kids rhyming keeps native clip audio.                               #
         # ------------------------------------------------------------------ #
         await self._update_calendar_status(video_id, PipelineStatus.SCRIPT_APPROVED, run_id)
 
         narration: Optional[NarrationAsset] = None
-        if self._config.visual_prompt_mode not in ("cinematic", "kids_rhyming"):
+        if self._uses_tts_narration():
             narration = await self._run_stage(
                 stage_name="narration_generator",
                 video_id=video_id,
                 run_id=run_id,
                 pre_status=PipelineStatus.NARRATION_READY,
-                coro_factory=lambda: self._narration_generator.generate(
-                    script=script,
-                    voice_id=self._config.voice_id,
-                    video_id=video_id,
-                ),
+                coro_factory=lambda: self._narration_coro(script, video_id),
             )
         else:
             logger.info(
-                "Orchestrator: cinematic mode — skipping TTS narration for video_id=%s",
+                "Orchestrator: kids_rhyming mode — skipping TTS narration for video_id=%s",
                 video_id,
             )
             self._emit_log(
                 event_type="stage_transition",
                 stage_name="narration_generator",
-                message="Skipped (cinematic mode — H3 native audio)",
+                message="Skipped (kids_rhyming mode — native clip audio)",
                 video_id=video_id,
             )
 
@@ -998,7 +1022,9 @@ class Orchestrator:
         * If the artefact **exists and is readable** → the stage has already
           completed; skip it and advance the resume cursor.
         * If the artefact **is missing or unreadable** → resume (restart) from
-          this stage and execute all subsequent stages normally.
+          this stage and execute the remaining generation stages. Final review
+          uses the same timeout as narration mode, then publishes if nobody
+          approves.
 
         Expected output artefacts per stage
         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1024,7 +1050,8 @@ class Orchestrator:
         )
         self._log_entries = []
 
-        # Guard: don't resume videos that were intentionally rejected or already done
+        # Guard: don't resume videos that were intentionally rejected or already done.
+        current_status: Optional[PipelineStatus] = None
         try:
             current_status = await self._content_calendar._get_status(video_id)
             skip_statuses = {
@@ -1032,7 +1059,6 @@ class Orchestrator:
                 PipelineStatus.VIDEO_REJECTED,
                 PipelineStatus.PUBLISHED,
                 PipelineStatus.SCHEDULED,
-                PipelineStatus.PIPELINE_ERROR,
             }
             if current_status in skip_statuses:
                 logger.info(
@@ -1042,6 +1068,12 @@ class Orchestrator:
                 return
         except Exception as exc:
             logger.warning("resume_pipeline: could not check status for %s: %s", video_id, exc)
+
+        upload_approved = current_status in {
+            PipelineStatus.APPROVED_FOR_UPLOAD,
+            PipelineStatus.AUTO_APPROVED_FOR_UPLOAD,
+            PipelineStatus.UPLOADING,
+        }
 
         self._emit_log(
             event_type="stage_transition",
@@ -1072,17 +1104,31 @@ class Orchestrator:
         )
 
         # Determine resume cursor: the first stage whose artefact is absent.
+        # Kids rhyming stores no MP3, so a missing narration file is expected.
         if script_bytes is None:
             resume_from = "script_writer"
-        elif narration_bytes is None:
+        elif self._uses_tts_narration() and narration_bytes is None:
             resume_from = "narration_generator"
         elif visual_bytes is None:
             resume_from = "visual_generator"
         elif metadata_bytes is None:
             resume_from = "metadata_generator"
         else:
-            # All generation artefacts are present; resume at publisher.
+            # All generation artefacts are present. Resume at final review,
+            # then publish after approval or the narration-mode timeout.
             resume_from = "publisher"
+
+        resume_stages = (
+            "script_writer",
+            "narration_generator",
+            "visual_generator",
+            "metadata_generator",
+            "publisher",
+        )
+        resume_index = resume_stages.index(resume_from)
+
+        def _should_run(stage_name: str) -> bool:
+            return resume_stages.index(stage_name) >= resume_index
 
         self._emit_log(
             event_type="stage_transition",
@@ -1154,144 +1200,245 @@ class Orchestrator:
                 )
 
         # Stage: script_writer
-        if resume_from in {"script_writer", "narration_generator",
-                           "visual_generator", "metadata_generator", "publisher"}:
-            if resume_from == "script_writer":
-                # Re-generate the script.
-                script = await self._run_stage(
-                    stage_name="script_writer",
+        if _should_run("script_writer"):
+            # Re-generate the script, then wait for Gate 1 approval.
+            script = await self._run_stage(
+                stage_name="script_writer",
+                video_id=video_id,
+                run_id=run_id,
+                pre_status=PipelineStatus.SCRIPTING,
+                coro_factory=lambda: self._script_writer.generate(
+                    topic=topics[0],  # type: ignore[index]
+                    style_profile=style_profile,  # type: ignore[arg-type]
                     video_id=video_id,
-                    run_id=run_id,
-                    pre_status=PipelineStatus.SCRIPTING,
-                    coro_factory=lambda: self._script_writer.generate(
-                        topic=topics[0],  # type: ignore[index]
-                        style_profile=style_profile,  # type: ignore[arg-type]
+                    script_duration_minutes=self._config.script_duration_minutes,
+                    script_style=self._config.script_style,
+                    visual_prompt_mode=self._config.visual_prompt_mode,
+                ),
+            )
+            if script.asset_url:
+                try:
+                    await self._content_calendar.update_asset_link(
+                        video_id, "script", script.asset_url
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("resume: could not update script_url for %s: %s", video_id, exc)
+            await self._update_calendar_status(
+                video_id, PipelineStatus.AWAITING_SCRIPT_REVIEW, run_id
+            )
+        else:
+            # Reconstruct Script object from the stored bytes.
+            assert script_bytes is not None
+            script = _reconstruct_script(video_id, script_bytes)
+
+        if (
+            _should_run("script_writer")
+            or current_status == PipelineStatus.AWAITING_SCRIPT_REVIEW
+        ):
+            gate1 = self.create_review_gate(gate_type="script", video_id=video_id)
+            script_links = [script.asset_url] if getattr(script, "asset_url", None) else []
+            if not script_links:
+                try:
+                    script_url = await self._asset_store.url(
                         video_id=video_id,
-                        script_duration_minutes=self._config.script_duration_minutes,
-                        script_style=self._config.script_style,
-                        visual_prompt_mode=self._config.visual_prompt_mode,
-                    ),
-                )
+                        subfolder=SubFolder.SCRIPTS,
+                        filename="script_v1.md",
+                    )
+                    if script_url:
+                        script_links.append(script_url)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "resume_pipeline: could not resolve script URL for %s: %s",
+                        video_id, exc,
+                    )
+            await gate1.trigger(asset_links=script_links)
+            gate1_result = await gate1.poll_until_action()
+            gate1_action = gate1_result.get("action")
+            self._emit_log(
+                event_type="stage_transition",
+                stage_name="review_gate_1",
+                message=f"Resume Gate 1 closed: action={gate1_action}",
+                video_id=video_id,
+            )
+            await self._flush_log(run_id, video_id)
+            if gate1_action == "reject":
                 await self._update_calendar_status(
-                    video_id, PipelineStatus.SCRIPT_APPROVED, run_id
+                    video_id, PipelineStatus.SCRIPT_REJECTED, run_id
                 )
-            else:
-                # Reconstruct Script object from the stored bytes.
-                assert script_bytes is not None
-                script = _reconstruct_script(video_id, script_bytes)
+                logger.info(
+                    "resume_pipeline: Gate 1 rejected for video_id=%s",
+                    video_id,
+                )
+                return
+            await self._update_calendar_status(
+                video_id, PipelineStatus.SCRIPT_APPROVED, run_id
+            )
 
         # Stage: narration_generator
-        if resume_from in {"narration_generator", "visual_generator",
-                           "metadata_generator", "publisher"}:
-            if resume_from == "narration_generator":
-                # Skip TTS in cinematic/kids_rhyming mode — no MP3 is generated or stored
-                if self._config.visual_prompt_mode in ("cinematic", "kids_rhyming"):
-                    logger.info(
-                        "resume_pipeline: cinematic mode — skipping TTS narration for video_id=%s",
-                        video_id,
-                    )
-                    narration = None  # type: ignore[assignment]
-                    # Advance to visual generator stage
-                    await self._update_calendar_status(
-                        video_id, PipelineStatus.GENERATING_VISUALS, run_id
-                    )
-                else:
-                    narration = await self._run_stage(
-                        stage_name="narration_generator",
-                        video_id=video_id,
-                        run_id=run_id,
-                        pre_status=PipelineStatus.NARRATION_READY,
-                        coro_factory=lambda: self._narration_generator.generate(
-                            script=script,  # type: ignore[arg-type]
-                            voice_id=self._config.voice_id,
-                            video_id=video_id,
-                        ),
-                    )
-                    # Update Notion with narration Drive URL
-                    if getattr(narration, "asset_url", None):
-                        try:
-                            await self._content_calendar.update_asset_link(video_id, "narration", narration.asset_url)
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning("resume: could not update narration_url for %s: %s", video_id, exc)
+        if _should_run("narration_generator"):
+            # Kids rhyming keeps native clip audio and stores no MP3.
+            if not self._uses_tts_narration():
+                logger.info(
+                    "resume_pipeline: kids_rhyming mode — skipping TTS narration for video_id=%s",
+                    video_id,
+                )
+                narration = None  # type: ignore[assignment]
+                await self._update_calendar_status(
+                    video_id, PipelineStatus.GENERATING_VISUALS, run_id
+                )
             else:
-                # Resuming from a later stage — reconstruct or None for cinematic/kids_rhyming
-                if self._config.visual_prompt_mode in ("cinematic", "kids_rhyming"):
-                    narration = None  # type: ignore[assignment]
-                else:
-                    assert narration_bytes is not None
-                    narration = _reconstruct_narration(video_id)
+                narration = await self._run_stage(
+                    stage_name="narration_generator",
+                    video_id=video_id,
+                    run_id=run_id,
+                    pre_status=PipelineStatus.NARRATION_READY,
+                    coro_factory=lambda: self._narration_coro(script, video_id),  # type: ignore[arg-type]
+                )
+                # Update Notion with narration Drive URL
+                if getattr(narration, "asset_url", None):
+                    try:
+                        await self._content_calendar.update_asset_link(video_id, "narration", narration.asset_url)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("resume: could not update narration_url for %s: %s", video_id, exc)
+        else:
+            # Resuming from a later stage — reconstruct TTS, or None for kids_rhyming
+            if not self._uses_tts_narration():
+                narration = None  # type: ignore[assignment]
+            else:
+                assert narration_bytes is not None
+                narration = _reconstruct_narration(video_id)
 
         # Stage: visual_generator
-        if resume_from in {"visual_generator", "metadata_generator", "publisher"}:
-            if resume_from == "visual_generator":
-                visual = await self._run_stage(
-                    stage_name="visual_generator",
+        if _should_run("visual_generator"):
+            visual = await self._run_stage(
+                stage_name="visual_generator",
+                video_id=video_id,
+                run_id=run_id,
+                pre_status=PipelineStatus.GENERATING_VISUALS,
+                coro_factory=lambda: self._visual_generator.generate(
+                    script=script,  # type: ignore[arg-type]
+                    narration=narration,  # type: ignore[arg-type]
+                    style_profile=style_profile,  # type: ignore[arg-type]
                     video_id=video_id,
-                    run_id=run_id,
-                    pre_status=PipelineStatus.GENERATING_VISUALS,
-                    coro_factory=lambda: self._visual_generator.generate(
-                        script=script,  # type: ignore[arg-type]
-                        narration=narration,  # type: ignore[arg-type]
-                        style_profile=style_profile,  # type: ignore[arg-type]
-                        video_id=video_id,
-                    ),
+                ),
+            )
+            await self._update_calendar_status(
+                video_id, PipelineStatus.VISUALS_READY, run_id
+            )
+            # Update Notion with video and thumbnail Drive URLs
+            try:
+                if getattr(visual, "mp4_url", None):
+                    await self._content_calendar.update_asset_link(video_id, "video", visual.mp4_url)
+                if getattr(visual, "thumbnail_url", None):
+                    await self._content_calendar.update_asset_link(video_id, "thumbnail", visual.thumbnail_url)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("resume: could not update video/thumbnail URLs for %s: %s", video_id, exc)
+        else:
+            assert visual_bytes is not None
+            visual = _reconstruct_visual(video_id)
+            # Resolve Drive URLs so the publisher can upload correctly
+            try:
+                mp4_url = await self._asset_store.url(
+                    video_id=video_id,
+                    subfolder=SubFolder.VIDEOS,
+                    filename=f"{video_id}_v1.mp4",
                 )
-                await self._update_calendar_status(
-                    video_id, PipelineStatus.VISUALS_READY, run_id
+                thumb_url = await self._asset_store.url(
+                    video_id=video_id,
+                    subfolder=SubFolder.THUMBNAILS,
+                    filename=f"{video_id}_v1.jpg",
                 )
-                # Update Notion with video and thumbnail Drive URLs
-                try:
-                    if getattr(visual, "mp4_url", None):
-                        await self._content_calendar.update_asset_link(video_id, "video", visual.mp4_url)
-                    if getattr(visual, "thumbnail_url", None):
-                        await self._content_calendar.update_asset_link(video_id, "thumbnail", visual.thumbnail_url)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("resume: could not update video/thumbnail URLs for %s: %s", video_id, exc)
-            else:
-                assert visual_bytes is not None
-                visual = _reconstruct_visual(video_id)
-                # Resolve Drive URLs so the publisher can upload correctly
-                try:
-                    mp4_url = await self._asset_store.url(
-                        video_id=video_id,
-                        subfolder=SubFolder.VIDEOS,
-                        filename=f"{video_id}_v1.mp4",
-                    )
-                    thumb_url = await self._asset_store.url(
-                        video_id=video_id,
-                        subfolder=SubFolder.THUMBNAILS,
-                        filename=f"{video_id}_v1.jpg",
-                    )
-                    visual = visual.model_copy(update={"mp4_url": mp4_url, "thumbnail_url": thumb_url})
-                    logger.info("resume_pipeline: resolved Drive URLs for video_id=%s", video_id)
-                except Exception as url_exc:
-                    logger.warning("resume_pipeline: could not resolve Drive URLs for %s: %s", video_id, url_exc)
+                visual = visual.model_copy(update={"mp4_url": mp4_url, "thumbnail_url": thumb_url})
+                logger.info("resume_pipeline: resolved Drive URLs for video_id=%s", video_id)
+            except Exception as url_exc:
+                logger.warning("resume_pipeline: could not resolve Drive URLs for %s: %s", video_id, url_exc)
         # Stage: metadata_generator
-        if resume_from in {"metadata_generator", "publisher"}:
-            if resume_from == "metadata_generator":
-                metadata = await self._run_stage(
-                    stage_name="metadata_generator",
+        if _should_run("metadata_generator"):
+            metadata = await self._run_stage(
+                stage_name="metadata_generator",
+                video_id=video_id,
+                run_id=run_id,
+                pre_status=PipelineStatus.GENERATING_METADATA,
+                coro_factory=lambda: self._metadata_generator.generate(
+                    script=script,  # type: ignore[arg-type]
+                    topics=topics,  # type: ignore[arg-type]
                     video_id=video_id,
-                    run_id=run_id,
-                    pre_status=PipelineStatus.GENERATING_METADATA,
-                    coro_factory=lambda: self._metadata_generator.generate(
-                        script=script,  # type: ignore[arg-type]
-                        topics=topics,  # type: ignore[arg-type]
+                ),
+            )
+            # Update Notion with metadata Drive URL
+            if getattr(metadata, "asset_url", None):
+                try:
+                    await self._content_calendar.update_asset_link(video_id, "metadata", metadata.asset_url)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("resume: could not update metadata_url for %s: %s", video_id, exc)
+        else:
+            assert metadata_bytes is not None
+            metadata = _reconstruct_metadata(video_id, metadata_bytes)
+
+        # Generation is complete. Wait the same Gate 2 timeout as narration
+        # mode, then publish if nobody approved.
+        if not upload_approved:
+            try:
+                await self._content_calendar.set_pipeline_end_time(video_id)
+            except Exception as exc:
+                logger.warning("Could not set pipeline_end_time for %s: %s", video_id, exc)
+            await self._update_calendar_status(
+                video_id, PipelineStatus.AWAITING_FINAL_REVIEW, run_id
+            )
+            asset_links: list[str] = []
+            try:
+                if getattr(visual, "mp4_url", None):
+                    asset_links.append(visual.mp4_url)  # type: ignore[union-attr]
+                if getattr(visual, "thumbnail_url", None):
+                    asset_links.append(visual.thumbnail_url)  # type: ignore[union-attr]
+                if getattr(script, "asset_url", None):
+                    asset_links.append(script.asset_url)  # type: ignore[union-attr]
+                elif script_bytes is not None:
+                    script_url = await self._asset_store.url(
                         video_id=video_id,
-                    ),
+                        subfolder=SubFolder.SCRIPTS,
+                        filename="script_v1.md",
+                    )
+                    if script_url:
+                        asset_links.append(script_url)
+                if narration is not None:
+                    narration_url = getattr(narration, "asset_url", None)
+                    if not narration_url:
+                        narration_url = await self._asset_store.url(
+                            video_id=video_id,
+                            subfolder=SubFolder.NARRATION,
+                            filename=getattr(narration, "mp3_path", f"{video_id}_v1.mp3"),
+                        )
+                    if narration_url:
+                        asset_links.append(narration_url)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "resume_pipeline: could not resolve Gate 2 asset links for %s: %s",
+                    video_id, exc,
                 )
-                # Update Notion with metadata Drive URL
-                if getattr(metadata, "asset_url", None):
-                    try:
-                        await self._content_calendar.update_asset_link(video_id, "metadata", metadata.asset_url)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("resume: could not update metadata_url for %s: %s", video_id, exc)
-            else:
-                assert metadata_bytes is not None
-                metadata = _reconstruct_metadata(video_id, metadata_bytes)
+            gate2 = self.create_review_gate(gate_type="final", video_id=video_id)
+            await gate2.trigger(asset_links=asset_links)
+            gate2_result = await gate2.poll_until_action()
+            self._emit_log(
+                event_type="stage_transition",
+                stage_name="review_gate_2",
+                message=f"Resume Gate 2 closed: action={gate2_result.get('action')}",
+                video_id=video_id,
+            )
+            await self._flush_log(run_id, video_id)
+            if gate2_result.get("action") == "reject":
+                await self._update_calendar_status(
+                    video_id, PipelineStatus.VIDEO_REJECTED, run_id
+                )
+                logger.info(
+                    "resume_pipeline: Gate 2 rejected for video_id=%s",
+                    video_id,
+                )
+                return
+            upload_approved = True
 
         # Stage: publisher
-        if resume_from == "publisher":
+        if _should_run("publisher") and upload_approved:
             await self._update_calendar_status(
                 video_id, PipelineStatus.APPROVED_FOR_UPLOAD, run_id
             )
@@ -1842,19 +1989,15 @@ class Orchestrator:
         # Advance past gate (batch mode: gates do not block generation).
         await self._update_calendar_status(video_id, PipelineStatus.SCRIPT_APPROVED, run_id)
 
-        # Stage: Narration_Generator (skipped in cinematic/kids_rhyming mode)
+        # Stage: Narration_Generator (skipped only in kids_rhyming mode)
         narration: Optional[NarrationAsset] = None
-        if self._config.visual_prompt_mode not in ("cinematic", "kids_rhyming"):
+        if self._uses_tts_narration():
             narration = await self._run_stage(
                 stage_name="narration_generator",
                 video_id=video_id,
                 run_id=run_id,
                 pre_status=PipelineStatus.NARRATION_READY,
-                coro_factory=lambda: self._narration_generator.generate(
-                    script=script,
-                    voice_id=self._config.voice_id,
-                    video_id=video_id,
-                ),
+                coro_factory=lambda: self._narration_coro(script, video_id),
             )
 
         # Update Notion with narration Drive URL

@@ -1338,21 +1338,19 @@ async def _generate_cinematic_t2va_brief(
             f"{s1_desc} is already mid-strike against {s2_desc}. {camera}. "
         )
 
-        # Speaker 1 line
+        # Speaker 1 line — visual only. The spoken track is the ElevenLabs voice.
         if line1:
             shot_body += (
-                f"The {s1_desc.split(',')[0].strip()} with a {s1_voice} (S1) says: "
-                f"<d>[English] {line1}</d> "
-                f"Their lips close fully after the last word. "
+                f"The {s1_desc.split(',')[0].strip()} faces {s2_desc} and delivers the line "
+                f"with a closed-mouth pause after the last word. "
             )
 
         # Cut to reaction / speaker 2
         if line2 and s2_desc:
             shot_body += (
                 f"[Shot 2] At 00:02.000, the camera cuts to {s2_desc}, already moving. "
-                f"The {s2_desc.split(',')[0].strip()} with a {s2_voice} (S2) replies: "
-                f"<d>[English] {line2}</d> "
-                f"Their lips close fully. "
+                f"The {s2_desc.split(',')[0].strip()} answers with a short head turn "
+                f"and a closed-mouth pause. "
             )
 
         if reaction:
@@ -2247,8 +2245,9 @@ class Visual_Generator:
 
         In ``narration`` mode: clips are generated as cinematic b-roll and
         muxed with the TTS narration MP3.
-        In ``cinematic`` mode: H3 T2VA briefs drive character dialogue and
-        native audio — no external narration is muxed in.
+        In ``cinematic`` mode: H3 clips keep the screenplay scenes and native
+        sound effects, then the same ElevenLabs voice used in narration mode
+        is mixed on top.
 
         Steps
         -----
@@ -3120,16 +3119,24 @@ class Visual_Generator:
         # ---------------------------------------------------------------------------
         # Audio handling — branches on visual_prompt_mode:
         #   narration: download TTS MP3 and mux as the single audio track
-        #   cinematic:  keep H3 native audio from each clip; concat with video
+        #   cinematic: mix H3 sound effects and score under the ElevenLabs voice
+        #   kids_rhyming: keep native audio from each clip
         # ---------------------------------------------------------------------------
-        cinematic_mode = self._visual_prompt_mode in ("cinematic", "kids_rhyming")
+        kids_native_audio = self._visual_prompt_mode == "kids_rhyming"
+        cinematic_tts = (
+            self._visual_prompt_mode == "cinematic" and bool(narration_mp3_path)
+        )
+        cinematic_mode = kids_native_audio or (
+            self._visual_prompt_mode == "cinematic" and not cinematic_tts
+        )
 
         local_mp3_path: Optional[Path] = None
         if not cinematic_mode:
-            # narration mode — download MP3 from asset store
+            # narration or cinematic TTS — download MP3 from asset store
             if not narration_mp3_path:
                 raise VisualGeneratorError(
-                    f"narration_mp3_path is required in narration mode for video_id={video_id}"
+                    f"narration_mp3_path is required in {self._visual_prompt_mode} mode "
+                    f"for video_id={video_id}"
                 )
             try:
                 mp3_bytes = await self._asset_store.read(
@@ -3201,7 +3208,7 @@ class Visual_Generator:
         concat_inputs = "".join(f"[v{i}]" for i in range(n_clips))
 
         if cinematic_mode:
-            # Cinematic mode: concat H3 native audio streams from each clip.
+            # Kids / legacy cinematic: concat native audio streams from each clip.
             # Clips without an audio stream get silent padding via aevalsrc.
             import subprocess as _sp  # noqa: PLC0415
             import shutil as _sh  # noqa: PLC0415
@@ -3248,23 +3255,80 @@ class Visual_Generator:
             # The concatenated video plays once, then the last frame loops
             # for any remaining audio duration via the tpad filter.
             # -shortest then trims both streams to the MP3 length.
-            filter_complex = (
-                ";".join(filter_parts)
-                + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vconcat]"
-                # tpad: hold last frame indefinitely so -shortest can trim to MP3 length
-                + f";[vconcat]tpad=stop_mode=clone:stop_duration=600[vout]"
-            )
-            cmd += [
-                "-filter_complex", filter_complex,
-                "-map", "[vout]",
-                "-map", f"{n_clips}:a",
-                "-c:v", "libx264",
-                "-r", str(_FFMPEG_FRAMERATE),
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-shortest",
-                str(output_path),
-            ]
+            # Cinematic TTS: keep H3 sound effects and score, then lay the
+            # ElevenLabs voice on top. Native clip audio is ducked so the
+            # narration voice stays intelligible.
+            if cinematic_tts:
+                import subprocess as _sp  # noqa: PLC0415
+                import shutil as _sh  # noqa: PLC0415
+                ffprobe_bin = _sh.which("ffprobe") or "/opt/homebrew/bin/ffprobe" or "ffprobe"
+
+                def _has_audio(path: Path) -> bool:
+                    r = _sp.run(
+                        [ffprobe_bin, "-v", "error", "-select_streams", "a",
+                         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+                        capture_output=True,
+                    )
+                    return bool(r.stdout.strip())
+
+                for i, (clip_path, _) in enumerate(clip_paths):
+                    seg_dur = segment_durations[i] if i < len(segment_durations) else _FALLBACK_CLIP_DURATION_S
+                    # Hold each picture slot to the clip duration so a short
+                    # H3 clip cannot pull later scenes out of sync.
+                    filter_parts[i] = filter_parts[i].replace(
+                        f"[v{i}]",
+                        f",tpad=stop_mode=clone:stop_duration={seg_dur:.2f},"
+                        f"trim=duration={seg_dur:.2f},setpts=PTS-STARTPTS[v{i}]",
+                    )
+                    if _has_audio(clip_path):
+                        filter_parts.append(
+                            f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                            f"volume=0.45,apad=whole_dur={seg_dur:.2f},"
+                            f"atrim=duration={seg_dur:.2f},asetpts=PTS-STARTPTS[sfx{i}]"
+                        )
+                    else:
+                        filter_parts.append(
+                            f"aevalsrc=0:channel_layout=stereo:sample_rate=44100"
+                            f":duration={seg_dur:.2f}[sfx{i}]"
+                        )
+
+                sfx_inputs = "".join(f"[sfx{i}]" for i in range(n_clips))
+                filter_complex = (
+                    ";".join(filter_parts)
+                    + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vout]"
+                    + f";{sfx_inputs}concat=n={n_clips}:v=0:a=1[sfx]"
+                    + f";[{n_clips}:a]aformat=sample_rates=44100:channel_layouts=stereo,apad[voice]"
+                    + ";[sfx][voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                )
+                cmd += [
+                    "-filter_complex", filter_complex,
+                    "-map", "[vout]",
+                    "-map", "[aout]",
+                    "-c:v", "libx264",
+                    "-r", str(_FFMPEG_FRAMERATE),
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-shortest",
+                    str(output_path),
+                ]
+            else:
+                filter_complex = (
+                    ";".join(filter_parts)
+                    + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vconcat]"
+                    # tpad: hold last frame indefinitely so -shortest can trim to MP3 length
+                    + f";[vconcat]tpad=stop_mode=clone:stop_duration=600[vout]"
+                )
+                cmd += [
+                    "-filter_complex", filter_complex,
+                    "-map", "[vout]",
+                    "-map", f"{n_clips}:a",
+                    "-c:v", "libx264",
+                    "-r", str(_FFMPEG_FRAMERATE),
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-shortest",
+                    str(output_path),
+                ]
 
         logger.debug("ffmpeg command: %s", " ".join(cmd))
 
