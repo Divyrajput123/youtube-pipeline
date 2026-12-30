@@ -25,7 +25,7 @@ on:
           - resume-all
           - resume-and-generate
       visual_prompt_mode:
-        description: 'Video style: narration (YouTube essay + TTS voice) or cinematic (screenplay + H3 native voice)'
+        description: 'Video style: narration (YouTube essay + TTS voice) or cinematic (screenplay scenes + full-story TTS voice)'
         required: false
         default: 'narration'
         type: choice

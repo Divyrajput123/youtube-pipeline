@@ -675,6 +675,7 @@ Use this exact format for each scene:
 
 ## SCENE [N] — [SLUG: e.g. INT. ROOFTOP - DUSK or EXT. CRATER - NIGHT]
 BEAT: [action OR dialogue]
+NARRATION: [20-35 words the narrator speaks over this scene. Name the characters. Say what just happened and why it matters.]
 [If dialogue:]
 CHAR1: [Character name and appearance: brief visual desc]
 VOICE1: [gender, voice quality, accent]
@@ -704,7 +705,9 @@ Action-only scenes: {action_clips} total (use for escalation and climax)
 Make the dialogue CINEMATIC. Each line should feel like it could be a movie poster quote.
 The topic "{topic.title}" should be the BACKDROP — the real story is the characters and their conflict.
 
-LINE1 and LINE2 must be words a character would actually say. Never put camera directions, editing notes, or instructions such as "cut before resolution", "unresolved ending", or "cold open" into LINE1, LINE2, ACTION, REACTION, or SOUND.
+Every scene MUST include NARRATION. Together, the NARRATION lines tell the full story from start to finish. A viewer who never read the script must understand who is fighting, why, and what just changed. Scene 1 names the characters and the stakes. Later scenes pay off the previous beat, then move the story forward. Keep each NARRATION to 20-35 words so it fits one 15-second clip.
+
+LINE1 and LINE2 must be words a character would actually say. Never put camera directions, editing notes, or instructions such as "cut before resolution", "unresolved ending", or "cold open" into NARRATION, LINE1, LINE2, ACTION, REACTION, or SOUND.
 
 Output ONLY the screenplay scenes in the format above. No preamble, no explanation.
 """
@@ -724,9 +727,10 @@ EDIT INSTRUCTIONS:
 
 REQUIREMENTS FOR THE REVISED SCREENPLAY:
 - Preserve all scene headings exactly: ## SCENE [N] — [SLUG]
-- Preserve all field names exactly: BEAT:, CHAR1:, VOICE1:, LINE1:, CHAR2:, VOICE2:, LINE2:, REACTION:, ACTION:, SOUND:, MUSIC:, DAMAGE:
+- Preserve all field names exactly: BEAT:, NARRATION:, CHAR1:, VOICE1:, LINE1:, CHAR2:, VOICE2:, LINE2:, REACTION:, ACTION:, SOUND:, MUSIC:, DAMAGE:
 - Apply the edit instructions faithfully (change dialogue, swap scenes, adjust tone, etc.)
 - Keep the same number of scenes unless explicitly asked to add/remove
+- Every scene keeps a NARRATION line of 20-35 words that tells that beat of the full story
 - Dialogue lines stay 3-8 words, subtext-driven, no on-the-nose emotion
 - LINE1 and LINE2 must be character dialogue only, never stage directions or production notes
 - Output ONLY the revised screenplay, no preamble, no explanations
@@ -823,7 +827,7 @@ class Script_Writer:
                 config.json or env var values.
             visual_prompt_mode: ``"narration"`` (default) generates a YouTube
                 essay script. ``"cinematic"`` generates a screenplay with
-                character dialogue and action beats for H3 native audio.
+                staged scenes and a NARRATION line that tells the full story.
 
         Returns:
             A :class:`~pipeline.models.Script` with ``asset_url`` set.

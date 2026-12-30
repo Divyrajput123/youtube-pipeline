@@ -498,7 +498,7 @@ class GoogleCloudTTSFallbackClient:
 
 
 _SCREENPLAY_FIELD_RE = re.compile(
-    r"^(BEAT|CHAR1|VOICE1|LINE1|CHAR2|VOICE2|LINE2|REACTION|ACTION|SOUND|MUSIC|DAMAGE)\s*:\s*(.*)$",
+    r"^(BEAT|NARRATION|CHAR1|VOICE1|LINE1|CHAR2|VOICE2|LINE2|REACTION|ACTION|SOUND|MUSIC|DAMAGE)\s*:\s*(.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
 _SCENE_HEADING_RE = re.compile(r"^#{2,3}\s+.+$", re.MULTILINE)
@@ -530,12 +530,13 @@ def _speakable_dialogue(text: str) -> str:
 
 
 def screenplay_scene_speech(content: str) -> list[str]:
-    """Return one speakable line per cinematic scene, preserving scene order.
+    """Return one speakable story line per cinematic scene, preserving scene order.
 
-    Dialogue scenes contribute LINE1 and LINE2. Action scenes stay silent so
-    the H3 sound effects can carry the beat. A scene with no spoken lines
-    stays in the list as an empty string so the later voice track can keep a
-    silent slot of the same clip duration.
+    Each scene prefers its NARRATION field so the narrator can tell the full
+    story over the staged clip. If NARRATION is missing, the scene falls back
+    to ACTION and any character lines. A scene with nothing speakable stays
+    in the list as an empty string so the voice track can keep a silent slot
+    of the same clip duration.
     """
     headings = list(_SCENE_HEADING_RE.finditer(content or ""))
     if headings:
@@ -553,9 +554,16 @@ def screenplay_scene_speech(content: str) -> list[str]:
             match.group(1).upper(): match.group(2).strip()
             for match in _SCREENPLAY_FIELD_RE.finditer(body)
         }
+        narration = _speakable_dialogue(fields.get("NARRATION", ""))
+        if narration:
+            scenes.append(narration)
+            continue
         parts: list[str] = []
+        action = _speakable_dialogue(fields.get("ACTION", ""))
         line1 = _speakable_dialogue(fields.get("LINE1", ""))
         line2 = _speakable_dialogue(fields.get("LINE2", ""))
+        if action:
+            parts.append(action)
         if line1:
             parts.append(line1)
         if line2:

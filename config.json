@@ -7,7 +7,7 @@
   "topic_research_provider": "perplexity",
   "_visual_video_provider_note": "Choose 'kling' for the Kling API, 'runpod' for LTX-Video RunPod server, or 'minimax_h3' for MiniMax H3 (best quality, 15s clips, 768p).",
   "visual_video_provider": "minimax_h3",
-  "_visual_prompt_mode_note": "narration = YouTube essay style (TTS voice + cinematic b-roll). cinematic = H3 screenplay scenes with the same ElevenLabs voice_id as narration mode.",
+  "_visual_prompt_mode_note": "narration = YouTube essay style (TTS voice + cinematic b-roll with quiet H3 sound effects). cinematic = H3 screenplay scenes with full-story ElevenLabs narration and quiet H3 sound effects.",
   "visual_prompt_mode": "narration",
   "narration_provider": "elevenlabs",
   "style_profile_cache_days": 7,

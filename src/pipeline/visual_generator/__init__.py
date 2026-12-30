@@ -15,8 +15,8 @@ Key design points
   JPEG is synthesised with Pillow (black background, white centred text) and
   fed to ffmpeg as a looped still image.
 * **Video compilation** — ``subprocess`` calls ``ffmpeg`` to concatenate clips
-  and mux with the narration MP3.  Clips originating from still-image
-  fallbacks use ``-loop 1 -t 3`` to produce a 3-second clip.
+  and mix the narration MP3 over quieter H3 sound effects.  Clips originating
+  from still-image fallbacks use ``-loop 1 -t 3`` to produce a 3-second clip.
 * **Thumbnail** — Pillow renders a 1280×720 JPEG using the first dominant
   colour from the StyleProfile, white text overlay, and a contrasting
   placeholder rectangle.  The file is compressed to stay < 2 MB.
@@ -78,6 +78,9 @@ _THUMBNAIL_MAX_BYTES: int = 2 * 1024 * 1024  # 2 MB
 _FFMPEG_FRAMERATE: int = 24
 _FFMPEG_RESOLUTION: str = "1920x1080"
 _FALLBACK_CLIP_DURATION_S: int = 3  # seconds for a still-image fallback clip
+# Narration stays intelligible if native H3 effects sit well below the voice.
+_NARRATION_SFX_VOLUME: float = 0.25
+_CINEMATIC_SFX_VOLUME: float = 0.80
 # NOTE: Do NOT add a _CLIP_DEFAULT_DURATION_S constant here.
 # Clip duration is always read from ViewmaxMCPClient.CLIP_DURATION so there
 # is exactly one source of truth per provider (kling=5, minimax_h3=15).
@@ -1357,10 +1360,11 @@ async def _generate_cinematic_t2va_brief(
         s2_desc = char2 or (character_descs.get("hero2_desc", "a fierce opponent") if character_descs else "a fierce opponent")
         s2_voice = voice2 or "cold calm voice"
 
-        # Build shot description
+        # Open on the two speakers so the spoken lines land on the matching faces.
         shot_body = (
             f"[Shot 1] {style}. {slug}. {damage_desc}. "
-            f"{s1_desc} is already mid-strike against {s2_desc}. {camera}. "
+            f"{s1_desc} and {s2_desc} face each other in a medium two-shot, "
+            f"both fully visible from frame one. {camera}. "
         )
 
         # Silent performance only. ElevenLabs reads LINE1/LINE2 later.
@@ -1590,7 +1594,7 @@ async def _generate_video_prompt_with_claude(
             "No establishing shot, no skyline, no characters standing still"
         )
         damage_level = "destruction already in motion, debris in the air, the impact has landed"
-        emotion_guidance = "shock and urgency — body already moving, mouth open mid-shout"
+        emotion_guidance = "shock and urgency — body already moving, jaw clenched"
     elif progress < 0.25:
         scene_phase = "immediate escalation: the next blow lands before the dust settles"
         damage_level = "windows bursting, pavement splitting, debris still airborne"
@@ -1602,7 +1606,7 @@ async def _generate_video_prompt_with_claude(
     elif progress < 0.75:
         scene_phase = "climax: heavy destruction, fires spreading, smoke filling air"
         damage_level = "buildings partially collapsed, debris everywhere, fires burning"
-        emotion_guidance = "intense fury, gritted teeth, screaming with effort, pushing limits"
+        emotion_guidance = "intense fury, gritted teeth, straining with effort, pushing limits"
     else:
         scene_phase = "final blow still landing: crater opening, no slow fade, no characters standing still"
         damage_level = "massive crater tearing open, skyscrapers mid-collapse, debris still moving"
@@ -1630,7 +1634,8 @@ async def _generate_video_prompt_with_claude(
     _MASTER_STYLE = (
         "Ultra realistic live-action Hollywood blockbuster, fast motion from "
         "frame one, high-speed camera, debris and bodies already moving, "
-        "no slow motion, no static pose, no empty skyline, no slow push-in."
+        "no slow motion, no static pose, no empty skyline, no slow push-in. "
+        "Sound effects only: impacts, debris, energy, wind. No voices or speech."
     )
 
     # Use dynamic character descriptions if available, else generic fallback
@@ -1747,9 +1752,18 @@ Write ONE prompt. End with the master style tag."""
             " Fast continuous action from frame one. "
             "No slow motion, no static pose, no empty skyline."
         )
+        sfx_lock = (
+            " Sound effects only: impacts, debris, energy, wind. "
+            "No voices or speech."
+        )
         if "no slow motion" not in prompt.lower():
             prompt = (prompt + motion_lock).strip()
+        if "no voices" not in prompt.lower():
+            prompt = (prompt + sfx_lock).strip()
         logger.info("Claude prompt clip %d/%d: %s", clip_num + 1, total_clips, prompt[:80])
+        if len(prompt) > 600 and prompt.endswith(sfx_lock.strip()):
+            body = prompt[: -len(sfx_lock.strip())].rstrip()
+            prompt = body[: max(0, 600 - len(sfx_lock))] + sfx_lock
         return prompt[:600]
 
     except Exception as exc:
@@ -1775,13 +1789,13 @@ def _build_scene_prompt_variant_fallback(
         body_chunk = body[:150]
 
     templates = [
-        f"Dynamic action: {title}. {body_chunk}. Fast motion, cinematic 4K.",
-        f"Battle scene: {body_chunk}. Explosion on impact, debris flying. 4K.",
-        f"Hero in motion: {body_chunk}. Camera tracking, dramatic lighting. 4K.",
-        f"Power unleashed: {title}. {body_chunk}. Energy surging, cinematic.",
-        f"Epic climax: {body_chunk}. Camera pulls back, golden light. IMAX 4K.",
+        f"Dynamic action: {title}. {body_chunk}. Fast motion, cinematic 4K. Sound effects only, no voices.",
+        f"Battle scene: {body_chunk}. Explosion on impact, debris flying. 4K. Sound effects only, no voices.",
+        f"Hero in motion: {body_chunk}. Camera tracking, dramatic lighting. 4K. Sound effects only, no voices.",
+        f"Power unleashed: {title}. {body_chunk}. Energy surging, cinematic. Sound effects only, no voices.",
+        f"Epic climax: {body_chunk}. Camera pulls back, golden light. IMAX 4K. Sound effects only, no voices.",
     ]
-    return templates[clip_num % len(templates)][:300]
+    return templates[clip_num % len(templates)][:400]
 
 
 # ---------------------------------------------------------------------------
@@ -2276,11 +2290,11 @@ class Visual_Generator:
     ) -> VisualAsset:
         """Generate a compiled MP4 and thumbnail JPEG for *video_id*.
 
-        In ``narration`` mode: clips are generated as cinematic b-roll and
-        muxed with the TTS narration MP3.
-        In ``cinematic`` mode: H3 clips keep the screenplay scenes and native
-        sound effects, then the same ElevenLabs voice used in narration mode
-        is mixed on top.
+        In ``narration`` mode: clips are generated as cinematic b-roll, native
+        H3 sound effects are kept low, and the TTS narration MP3 stays on top.
+        In ``cinematic`` mode: H3 clips keep the screenplay scenes and quiet
+        native sound effects, then the ElevenLabs narrator tells the full
+        story over each scene.
 
         Steps
         -----
@@ -2618,11 +2632,23 @@ class Visual_Generator:
         _pod_id = os.environ.get("RUNPOD_H3_POD_ID", "").strip()
         _comfyui_url = f"https://{_pod_id}-8188.proxy.runpod.net" if _pod_id else ""
 
+        def _scene_location(title: str) -> str:
+            slug_match = re.search(r"—\s*(.+)$", title)
+            return (slug_match.group(1) if slug_match else title).strip().lower()
+
         for clip_idx, (segment, prompt) in enumerate(zip(segments, prompts)):
+            # Chain only when the next scene stays in the same location.
+            # A location change must open on the new setting, otherwise the
+            # spoken lines start over the previous scene's last frame.
+            same_location = (
+                clip_idx > 0
+                and _scene_location(segment.title) == _scene_location(segments[clip_idx - 1].title)
+            )
+            chain_frame = last_frame_filename if same_location else None
             logger.info(
                 "Visual_Generator [cinematic]: clip %d/%d — %s%s",
                 clip_idx + 1, total_clips, segment.title[:50],
-                f" [chaining from clip {clip_idx}]" if last_frame_filename else " [T2V anchor]",
+                f" [chaining from clip {clip_idx}]" if chain_frame else " [T2V anchor]",
             )
 
             # Inject first_frame into the viewmax client call for this clip
@@ -2632,7 +2658,7 @@ class Visual_Generator:
             # The cleanest path: temporarily set first_frame on the client before calling.
             # Use a context-safe approach: pass via a per-call attribute.
             if hasattr(self._viewmax, "_call_minimax_h3"):
-                self._viewmax._next_first_frame = last_frame_filename
+                self._viewmax._next_first_frame = chain_frame
             else:
                 self._viewmax._next_first_frame = None
 
@@ -3151,7 +3177,7 @@ class Visual_Generator:
 
         # ---------------------------------------------------------------------------
         # Audio handling — branches on visual_prompt_mode:
-        #   narration: download TTS MP3 and mux as the single audio track
+        #   narration: mix quiet H3 sound effects under the TTS MP3
         #   cinematic: mix H3 sound effects and score under the ElevenLabs voice
         #   kids_rhyming: keep native audio from each clip
         # ---------------------------------------------------------------------------
@@ -3317,7 +3343,7 @@ class Visual_Generator:
                     if _has_audio(clip_path):
                         filter_parts.append(
                             f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-                            f"volume=0.80,apad=whole_dur={seg_dur:.2f},"
+                            f"volume={_NARRATION_SFX_VOLUME:.2f},apad=whole_dur={seg_dur:.2f},"
                             f"atrim=duration={seg_dur:.2f},asetpts=PTS-STARTPTS[sfx{i}]"
                         )
                     else:
@@ -3327,13 +3353,26 @@ class Visual_Generator:
                         )
 
                 sfx_inputs = "".join(f"[sfx{i}]" for i in range(n_clips))
+                narration_dur = sum(segment_durations)
+                try:
+                    probe = _sp.run(
+                        [ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+                         "-of", "default=noprint_wrappers=1:nokey=1", str(local_mp3_path)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if probe.returncode == 0 and probe.stdout.strip():
+                        narration_dur = float(probe.stdout.strip())
+                except Exception:
+                    pass
                 filter_complex = (
                     ";".join(filter_parts)
-                    + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vout]"
+                    + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vconcat]"
+                    + f";[vconcat]tpad=stop_mode=clone:stop_duration=2,"
+                    + f"trim=duration={narration_dur:.2f},setpts=PTS-STARTPTS[vout]"
                     + f";{sfx_inputs}concat=n={n_clips}:v=0:a=1[sfx]"
                     + f";[{n_clips}:a]aformat=sample_rates=44100:channel_layouts=stereo,apad,asplit=2[voice_sc][voice_mix]"
                     + ";[sfx][voice_sc]sidechaincompress=threshold=0.02:ratio=12:attack=8:release=220:makeup=1[ducked]"
-                    + ";[ducked][voice_mix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                    + ";[voice_mix][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
                 )
                 cmd += [
                     "-filter_complex", filter_complex,
@@ -3347,16 +3386,48 @@ class Visual_Generator:
                     str(output_path),
                 ]
             else:
+                # Narration: keep H3 sound effects under the ElevenLabs voice.
+                # Effects stay quiet, then duck further while the narrator speaks.
+                import subprocess as _sp  # noqa: PLC0415
+                import shutil as _sh  # noqa: PLC0415
+                ffprobe_bin = _sh.which("ffprobe") or "/opt/homebrew/bin/ffprobe" or "ffprobe"
+
+                def _has_audio(path: Path) -> bool:
+                    r = _sp.run(
+                        [ffprobe_bin, "-v", "error", "-select_streams", "a",
+                         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+                        capture_output=True,
+                    )
+                    return bool(r.stdout.strip())
+
+                for i, (clip_path, _) in enumerate(clip_paths):
+                    seg_dur = segment_durations[i] if i < len(segment_durations) else _FALLBACK_CLIP_DURATION_S
+                    if _has_audio(clip_path):
+                        filter_parts.append(
+                            f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                            f"volume={_NARRATION_SFX_VOLUME:.2f},apad=whole_dur={seg_dur:.2f},"
+                            f"atrim=duration={seg_dur:.2f},asetpts=PTS-STARTPTS[sfx{i}]"
+                        )
+                    else:
+                        filter_parts.append(
+                            f"aevalsrc=0:channel_layout=stereo:sample_rate=44100"
+                            f":duration={seg_dur:.2f}[sfx{i}]"
+                        )
+
+                sfx_inputs = "".join(f"[sfx{i}]" for i in range(n_clips))
                 filter_complex = (
                     ";".join(filter_parts)
                     + f";{concat_inputs}concat=n={n_clips}:v=1:a=0[vconcat]"
-                    # tpad: hold last frame indefinitely so -shortest can trim to MP3 length
                     + f";[vconcat]tpad=stop_mode=clone:stop_duration=600[vout]"
+                    + f";{sfx_inputs}concat=n={n_clips}:v=0:a=1[sfx]"
+                    + f";[{n_clips}:a]aformat=sample_rates=44100:channel_layouts=stereo,apad,asplit=2[voice_sc][voice_mix]"
+                    + ";[sfx][voice_sc]sidechaincompress=threshold=0.02:ratio=8:attack=8:release=220:makeup=1[ducked]"
+                    + ";[voice_mix][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
                 )
                 cmd += [
                     "-filter_complex", filter_complex,
                     "-map", "[vout]",
-                    "-map", f"{n_clips}:a",
+                    "-map", "[aout]",
                     "-c:v", "libx264",
                     "-r", str(_FFMPEG_FRAMERATE),
                     "-pix_fmt", "yuv420p",

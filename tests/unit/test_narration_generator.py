@@ -468,8 +468,28 @@ SOUND: wind only
     scenes = screenplay_scene_speech(screenplay)
     assert scenes == [
         "You're late. I was watching.",
+        "Hollow Purple tears through the shrine.",
         "",
-        "",
+    ]
+
+
+def test_screenplay_scene_speech_prefers_narration() -> None:
+    screenplay = """
+## SCENE 1 — EXT. CRATER - NIGHT
+BEAT: dialogue
+NARRATION: Gojo arrives late and finds Sukuna already waiting in the ruined crater.
+LINE1: You're late.
+LINE2: I was watching.
+
+## SCENE 2 — EXT. CRATER - NIGHT
+BEAT: action
+NARRATION: Gojo answers with Hollow Purple and tears the shrine apart.
+ACTION: Hollow Purple tears through the shrine.
+"""
+    scenes = screenplay_scene_speech(screenplay)
+    assert scenes == [
+        "Gojo arrives late and finds Sukuna already waiting in the ruined crater.",
+        "Gojo answers with Hollow Purple and tears the shrine apart.",
     ]
 
 
